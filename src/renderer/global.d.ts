@@ -1,4 +1,7 @@
-import { ServerConfig, SftpEntry } from '../shared/types'
+import { ServerConfig, SftpEntry, SshConnectResult, HostKeyRequest, KnownHostEntry, TerminalSize } from '../shared/types'
+
+// Mirror of the contextBridge surface in src/main/preload.ts — keep both in sync.
+// Every on*() subscription returns its own unsubscribe function.
 
 declare global {
   interface Window {
@@ -7,14 +10,18 @@ declare global {
       saveServer(s: ServerConfig): Promise<void>
       deleteServer(id: string): Promise<void>
 
-      sshConnect(server: ServerConfig, sessionId: string): Promise<{ success: boolean; error?: string; authError?: boolean }>
-      sshConnectWithPassword(server: ServerConfig, password: string, sessionId: string): Promise<{ success: boolean; error?: string; authError?: boolean }>
+      sshConnect(server: ServerConfig, sessionId: string, size?: TerminalSize): Promise<SshConnectResult>
+      sshConnectWithPassword(server: ServerConfig, password: string, sessionId: string, size?: TerminalSize): Promise<SshConnectResult>
       sshDisconnect(sessionId: string): void
       sshInput(sessionId: string, data: string): void
       sshResize(sessionId: string, cols: number, rows: number): void
-      onSshData(cb: (sessionId: string, data: string) => void): void
-      onSshClose(cb: (sessionId: string) => void): void
-      offSshListeners(): void
+      onSshData(cb: (sessionId: string, data: string) => void): () => void
+      onSshClose(cb: (sessionId: string) => void): () => void
+
+      onHostKeyPrompt(cb: (request: HostKeyRequest) => void): () => void
+      hostKeyRespond(promptId: string, trust: boolean): Promise<void>
+      listKnownHosts(): Promise<KnownHostEntry[]>
+      forgetHost(host: string, port: number): Promise<void>
 
       sftpHomeDir(server: ServerConfig): Promise<string>
       sftpStat(server: ServerConfig, remotePath: string): Promise<boolean>
@@ -28,13 +35,12 @@ declare global {
       fileOpen(server: ServerConfig, remotePath: string): Promise<{ localPath: string }>
       fileUploadAtomic(server: ServerConfig, localPath: string, remotePath: string): Promise<void>
       fileStopWatch(localPath: string): Promise<void>
-      onFileChanged(cb: (localPath: string, remotePath: string, server: ServerConfig) => void): void
-      offFileChanged(): void
+      onFileChanged(cb: (localPath: string, remotePath: string, server: ServerConfig) => void): () => void
 
       sftpStartDrag(server: ServerConfig, remotePath: string): Promise<void>
+
       sftpUploadWithProgress(server: ServerConfig, localPath: string, remotePath: string, uploadId: string): Promise<void>
-      onUploadProgress(cb: (uploadId: string, pct: number, transferred: number, total: number) => void): void
-      offUploadProgress(): void
+      onUploadProgress(cb: (uploadId: string, pct: number, transferred: number, total: number) => void): () => void
     }
   }
 }

@@ -3,7 +3,7 @@ import path from 'path'
 import os from 'os'
 import { BrowserWindow } from 'electron'
 import { ServerConfig } from '../shared/types'
-import { Client } from 'ssh2'
+import { sftpDownload, sftpUpload, sftpReplace } from './ssh-manager'
 
 interface WatchedFile {
   localPath: string
@@ -14,6 +14,7 @@ interface WatchedFile {
   debounceTimer?: ReturnType<typeof setTimeout>
 }
 
+const UPLOAD_ATTEMPTS = 3
 const watched = new Map<string, WatchedFile>()
 
 export function getTempDir(): string {
@@ -33,16 +34,11 @@ export async function openRemoteFile(
   fs.mkdirSync(dir, { recursive: true })
   const localPath = path.join(dir, filename)
 
-  await sftpDownloadDirect(server, remotePath, localPath)
+  await sftpDownload(server, remotePath, localPath)
 
-  const stat = fs.statSync(localPath)
-  const lastMtime = stat.mtimeMs
+  const lastMtime = fs.statSync(localPath).mtimeMs
 
-  const existing = watched.get(localPath)
-  if (existing) {
-    existing.watcher.close()
-    watched.delete(localPath)
-  }
+  stopWatching(localPath)
 
   const watcher = fs.watch(localPath, { persistent: false }, () => {
     const entry = watched.get(localPath)
@@ -53,9 +49,9 @@ export async function openRemoteFile(
         const newStat = fs.statSync(localPath)
         if (newStat.mtimeMs !== entry.lastMtime) {
           entry.lastMtime = newStat.mtimeMs
-          win.webContents.send('file:changed', localPath, remotePath, server)
+          if (!win.isDestroyed()) win.webContents.send('file:changed', localPath, remotePath, server)
         }
-      } catch {}
+      } catch { /* file vanished — nothing to report */ }
     }, 500)
   })
 
@@ -63,118 +59,46 @@ export async function openRemoteFile(
   return { localPath }
 }
 
+/** Upload to a temporary name, then move it over the original. */
 export async function uploadFileAtomic(
   server: ServerConfig,
   localPath: string,
   remotePath: string
 ): Promise<void> {
   const tmpRemote = remotePath + '.ownssh-tmp'
+  let lastError: unknown
 
-  await sftpUploadDirect(server, localPath, tmpRemote)
-  await sftpRenameDirect(server, tmpRemote, remotePath)
+  for (let attempt = 1; attempt <= UPLOAD_ATTEMPTS; attempt++) {
+    try {
+      await sftpUpload(server, localPath, tmpRemote)
+      await sftpReplace(server, tmpRemote, remotePath)
+      return
+    } catch (err) {
+      lastError = err
+      if (attempt < UPLOAD_ATTEMPTS) {
+        await new Promise(resolve => setTimeout(resolve, 1000 * attempt))
+      }
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error(String(lastError))
 }
 
+/** Stops watching. The local copy is kept — the user may still have it open. */
 export function stopWatching(localPath: string): void {
   const entry = watched.get(localPath)
-  if (entry) {
-    entry.watcher.close()
-    watched.delete(localPath)
-    try { fs.unlinkSync(entry.localPath) } catch {}
-  }
+  if (!entry) return
+  clearTimeout(entry.debounceTimer)
+  entry.watcher.close()
+  watched.delete(localPath)
 }
 
+/** Called on quit: stop watching and remove the downloaded temp copies. */
 export function cleanupAllWatchers(): void {
-  for (const [, entry] of watched) {
+  for (const entry of watched.values()) {
+    clearTimeout(entry.debounceTimer)
     entry.watcher.close()
-    try { fs.unlinkSync(entry.localPath) } catch {}
+    try { fs.unlinkSync(entry.localPath) } catch { /* still open or already gone */ }
   }
   watched.clear()
-}
-
-// --- direct SFTP helpers (own connection each time) ---
-
-function buildConnectConfig(server: ServerConfig): Parameters<Client['connect']>[0] {
-  const cfg: Parameters<Client['connect']>[0] = {
-    host: server.host,
-    port: server.port,
-    username: server.username,
-    readyTimeout: 10000,
-  }
-  if (server.authType === 'password' && server.password) {
-    cfg.password = server.password
-  } else if (server.authType === 'key' && server.privateKeyPath) {
-    cfg.privateKey = fs.readFileSync(server.privateKeyPath)
-  }
-  return cfg
-}
-
-function sftpDownloadDirect(server: ServerConfig, remote: string, local: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const client = new Client()
-    client.on('ready', () => {
-      client.sftp((err, sftp) => {
-        if (err) { client.end(); return reject(err) }
-        sftp.fastGet(remote, local, err2 => {
-          client.end()
-          err2 ? reject(err2) : resolve()
-        })
-      })
-    })
-    client.on('error', reject)
-    client.connect(buildConnectConfig(server))
-  })
-}
-
-function sftpUploadDirect(server: ServerConfig, local: string, remote: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const client = new Client()
-    let attempts = 0
-    const tryConnect = () => {
-      client.connect(buildConnectConfig(server))
-    }
-    client.on('ready', () => {
-      client.sftp((err, sftp) => {
-        if (err) { client.end(); return reject(err) }
-        sftp.fastPut(local, remote, err2 => {
-          client.end()
-          if (err2) {
-            attempts++
-            if (attempts < 3) {
-              setTimeout(tryConnect, 1000 * attempts)
-            } else {
-              reject(err2)
-            }
-          } else {
-            resolve()
-          }
-        })
-      })
-    })
-    client.on('error', err => {
-      attempts++
-      if (attempts < 3) {
-        setTimeout(tryConnect, 1000 * attempts)
-      } else {
-        reject(err)
-      }
-    })
-    tryConnect()
-  })
-}
-
-function sftpRenameDirect(server: ServerConfig, from: string, to: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const client = new Client()
-    client.on('ready', () => {
-      client.sftp((err, sftp) => {
-        if (err) { client.end(); return reject(err) }
-        sftp.rename(from, to, err2 => {
-          client.end()
-          err2 ? reject(err2) : resolve()
-        })
-      })
-    })
-    client.on('error', reject)
-    client.connect(buildConnectConfig(server))
-  })
 }

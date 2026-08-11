@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react'
+import { useState, useMemo } from 'react'
 import { ServerConfig } from '../../shared/types'
 import { TabType } from '../store/usePaneStore'
 import ServerForm from './ServerForm'
@@ -63,7 +63,10 @@ export default function Sidebar({ servers, activeServerId, onOpenTab, onSaveServ
   return (
     <aside className="sidebar">
       <div className="sidebar-header">
-        <h1>OwnSSH</h1>
+        <div className="sidebar-title">
+          <div className="app-mark">❯</div>
+          <h1>OwnSSH</h1>
+        </div>
         <button className="btn-icon" title="Add server" onClick={() => setFormOpen(true)}>
           <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
             <path d="M7 1v12M1 7h12" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/>
@@ -72,21 +75,24 @@ export default function Sidebar({ servers, activeServerId, onOpenTab, onSaveServ
       </div>
 
       {/* Search box */}
-      <div style={{ padding: '6px 10px', borderBottom: '1px solid var(--border)' }}>
+      <div className="sidebar-search">
         <div style={{ position: 'relative' }}>
-          <span style={{
-            position: 'absolute', left: 8, top: '50%', transform: 'translateY(-50%)',
-            color: 'var(--text-dim)', fontSize: 12, pointerEvents: 'none',
-          }}>🔍</span>
+          <svg
+            width="12" height="12" viewBox="0 0 16 16" fill="none"
+            style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--text-dim)', pointerEvents: 'none' }}
+          >
+            <circle cx="7" cy="7" r="4.5" stroke="currentColor" strokeWidth="1.6" />
+            <path d="M10.5 10.5 14 14" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+          </svg>
           <input
             value={search}
             onChange={e => setSearch(e.target.value)}
             placeholder="Search servers…"
-            style={{ paddingLeft: 26, fontSize: 12, height: 28 }}
+            style={{ paddingLeft: 28, fontSize: 12, height: 30 }}
           />
         </div>
         {searchHint && (
-          <div style={{ fontSize: 10, color: 'var(--text-dim)', marginTop: 3, paddingLeft: 4 }}>
+          <div style={{ fontSize: 10, color: 'var(--text-dim)', marginTop: 5, paddingLeft: 4, letterSpacing: '0.2px' }}>
             {searchHint} · {filtered.length} result{filtered.length !== 1 ? 's' : ''}
           </div>
         )}
@@ -150,29 +156,17 @@ export default function Sidebar({ servers, activeServerId, onOpenTab, onSaveServ
       {contextMenu && (
         <>
           <div style={{ position: 'fixed', inset: 0, zIndex: 999 }} onClick={closeCtx} />
-          <div style={{
-            position: 'fixed', left: contextMenu.x, top: contextMenu.y,
-            background: 'var(--bg3)', border: '1px solid var(--border)',
-            borderRadius: 8, padding: 4, zIndex: 1000,
-            boxShadow: '0 8px 32px rgba(0,0,0,0.5)', minWidth: 160,
-          }}>
+          <div className="ctx-menu" style={{ position: 'fixed', left: contextMenu.x, top: contextMenu.y, zIndex: 1000, minWidth: 170 }}>
             {[
               { label: 'Open Terminal', icon: '⬛', action: () => { onOpenTab(contextMenu.server, 'terminal'); closeCtx() } },
               { label: 'Open SFTP', icon: '📁', action: () => { onOpenTab(contextMenu.server, 'sftp'); closeCtx() } },
               { label: 'Edit', icon: '✎', action: () => { setEditServer(contextMenu.server); closeCtx() } },
               { label: 'Delete', icon: '✕', action: () => { onDeleteServer(contextMenu.server.id); closeCtx() }, danger: true },
             ].map(item => (
-              <button
-                key={item.label} onClick={item.action}
-                style={{
-                  display: 'flex', alignItems: 'center', gap: 8,
-                  width: '100%', padding: '7px 12px', borderRadius: 5, fontSize: 13,
-                  color: item.danger ? 'var(--red)' : 'var(--text)', transition: 'background 0.1s',
-                }}
-                onMouseEnter={e => (e.currentTarget.style.background = 'var(--surface)')}
-                onMouseLeave={e => (e.currentTarget.style.background = '')}
-              >
-                <span style={{ width: 16, textAlign: 'center', fontSize: 12 }}>{item.icon}</span>
+              <button key={item.label} onClick={item.action} className={`ctx-item${item.danger ? ' danger' : ''}`}>
+                <span style={{ width: 16, textAlign: 'center', fontSize: 12, color: item.danger ? 'var(--red)' : 'var(--text-dim)' }}>
+                  {item.icon}
+                </span>
                 {item.label}
               </button>
             ))}

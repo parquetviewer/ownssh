@@ -1,5 +1,5 @@
 import React, { useRef, useCallback } from 'react'
-import { PaneNode, LeafPane, SplitPane, Tab } from '../store/usePaneStore'
+import { PaneNode, LeafPane, SplitPane } from '../store/usePaneStore'
 import { ServerConfig } from '../../shared/types'
 import TabBar from './TabBar'
 import Terminal from './Terminal'
@@ -154,9 +154,7 @@ function LeafView({ node, servers, activePaneId, onSetActivePane, onSplitPane, o
         onSplitH={() => onSplitPane(node.id, 'h')}
         onSplitV={() => onSplitPane(node.id, 'v')}
         onClosePane={() => onClosePane(node.id)}
-        onOpenSftpHere={sid => onOpenCompanion(node.id, sid, 'sftp', 'here')}
-        onOpenSftpSplitH={sid => onOpenCompanion(node.id, sid, 'sftp', 'h')}
-        onOpenSftpSplitV={sid => onOpenCompanion(node.id, sid, 'sftp', 'v')}
+        onOpenCompanion={(serverId, type, split) => onOpenCompanion(node.id, serverId, type, split)}
       />
 
       <div style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column', position: 'relative' }}>

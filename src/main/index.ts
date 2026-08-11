@@ -1,18 +1,26 @@
-import { app, BrowserWindow, ipcMain, dialog, shell } from 'electron'
+import { app, BrowserWindow, ipcMain, dialog, shell, nativeImage } from 'electron'
 import path from 'path'
 import fs from 'fs'
-import { ServerConfig } from '../shared/types'
+import { SFTPWrapper } from 'ssh2'
+import { ServerConfig, TerminalSize } from '../shared/types'
 import { getServers, saveServer, deleteServer } from './store'
 import {
-  connectSSH, connectSSHWithPassword, disconnectSSH, writeSSH, resizeSSH,
+  connectSSH, connectSSHWithPassword, disconnectSSH, disconnectAllSessions, forgetSession, writeSSH, resizeSSH,
   sftpList, sftpStat, sftpDownload, sftpUpload, sftpMkdir, sftpDelete, sftpRename,
   sftpGetHomeDir,
 } from './ssh-manager'
+import { withSftp, closeAllConnections } from './ssh-pool'
+import { setPromptWindow, resolveHostKeyRequest, listKnownHosts, forgetHost } from './known-hosts'
 import { openRemoteFile, uploadFileAtomic, stopWatching, cleanupAllWatchers, getTempDir } from './file-watcher'
 
 let isDev = process.env.NODE_ENV === 'development'
 
-let win: BrowserWindow
+let win: BrowserWindow | null = null
+
+function requireWindow(): BrowserWindow {
+  if (!win || win.isDestroyed()) throw new Error('Application window is not available')
+  return win
+}
 
 function createWindow() {
   win = new BrowserWindow({
@@ -27,6 +35,12 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
     },
+  })
+
+  setPromptWindow(win)
+  win.on('closed', () => {
+    win = null
+    setPromptWindow(null)
   })
 
   if (isDev) {
@@ -44,10 +58,18 @@ app.whenReady().then(() => {
   })
 })
 
-app.on('window-all-closed', () => {
+function shutdown() {
   cleanupAllWatchers()
+  disconnectAllSessions()
+  closeAllConnections()
+}
+
+app.on('window-all-closed', () => {
+  shutdown()
   if (process.platform !== 'darwin') app.quit()
 })
+
+app.on('before-quit', shutdown)
 
 // --- IPC: Servers ---
 ipcMain.handle('servers:list', () => getServers())
@@ -55,17 +77,27 @@ ipcMain.handle('servers:save', (_e, server: ServerConfig) => saveServer(server))
 ipcMain.handle('servers:delete', (_e, id: string) => deleteServer(id))
 
 // --- IPC: SSH Terminal ---
-ipcMain.handle('ssh:connect', (_e, server: ServerConfig, sessionId: string) =>
-  connectSSH(server, sessionId, win)
+ipcMain.handle('ssh:connect', (_e, server: ServerConfig, sessionId: string, size?: TerminalSize) =>
+  connectSSH(server, sessionId, requireWindow(), size)
 )
-ipcMain.handle('ssh:connectWithPassword', (_e, server: ServerConfig, password: string, sessionId: string) =>
-  connectSSHWithPassword(server, password, sessionId, win)
+ipcMain.handle('ssh:connectWithPassword', (_e, server: ServerConfig, password: string, sessionId: string, size?: TerminalSize) =>
+  connectSSHWithPassword(server, password, sessionId, requireWindow(), size)
 )
-ipcMain.handle('ssh:disconnect', (_e, sessionId: string) => disconnectSSH(sessionId))
+ipcMain.handle('ssh:disconnect', (_e, sessionId: string) => {
+  disconnectSSH(sessionId)
+  forgetSession(sessionId)
+})
 ipcMain.on('ssh:input', (_e, sessionId: string, data: string) => writeSSH(sessionId, data))
 ipcMain.on('ssh:resize', (_e, sessionId: string, cols: number, rows: number) =>
   resizeSSH(sessionId, cols, rows)
 )
+
+// --- IPC: Host keys ---
+ipcMain.handle('ssh:hostKeyResponse', (_e, promptId: string, trust: boolean) =>
+  resolveHostKeyRequest(promptId, trust)
+)
+ipcMain.handle('ssh:knownHosts', () => listKnownHosts())
+ipcMain.handle('ssh:forgetHost', (_e, host: string, port: number) => forgetHost(host, port))
 
 // --- IPC: SFTP ---
 ipcMain.handle('sftp:homeDir', (_e, server: ServerConfig) => sftpGetHomeDir(server))
@@ -74,13 +106,13 @@ ipcMain.handle('sftp:list', (_e, server: ServerConfig, remotePath: string) =>
   sftpList(server, remotePath)
 )
 ipcMain.handle('sftp:download', async (_e, server: ServerConfig, remotePath: string) => {
-  const { filePath } = await dialog.showSaveDialog(win, {
+  const { filePath } = await dialog.showSaveDialog(requireWindow(), {
     defaultPath: path.basename(remotePath),
   })
   if (filePath) await sftpDownload(server, remotePath, filePath)
 })
 ipcMain.handle('sftp:upload', async (_e, server: ServerConfig, remotePath: string) => {
-  const { filePaths } = await dialog.showOpenDialog(win, { properties: ['openFile'] })
+  const { filePaths } = await dialog.showOpenDialog(requireWindow(), { properties: ['openFile'] })
   if (filePaths[0]) await sftpUpload(server, filePaths[0], remotePath + '/' + path.basename(filePaths[0]))
 })
 ipcMain.handle('sftp:mkdir', (_e, server: ServerConfig, remotePath: string) =>
@@ -95,8 +127,9 @@ ipcMain.handle('sftp:rename', (_e, server: ServerConfig, oldPath: string, newPat
 
 // --- IPC: File open/watch/upload ---
 ipcMain.handle('file:open', async (_e, server: ServerConfig, remotePath: string) => {
-  const { localPath } = await openRemoteFile(server, remotePath, win)
-  await shell.openPath(localPath)
+  const { localPath } = await openRemoteFile(server, remotePath, requireWindow())
+  const error = await shell.openPath(localPath)
+  if (error) throw new Error(error)
   return { localPath }
 })
 
@@ -114,66 +147,37 @@ ipcMain.handle('sftp:startDrag', async (_e, server: ServerConfig, remotePath: st
   const dir = path.join(getTempDir(), server.host.replace(/[^a-z0-9]/gi, '_'))
   fs.mkdirSync(dir, { recursive: true })
   const localPath = path.join(dir, filename)
+
+  const icon = nativeImage.createFromPath(path.join(app.getAppPath(), 'assets', 'file-icon.png'))
+  if (icon.isEmpty()) throw new Error('Drag icon is missing (assets/file-icon.png)')
+
   await sftpDownload(server, remotePath, localPath)
-  win.webContents.startDrag({ file: localPath, icon: path.join(__dirname, '../../assets/file-icon.png') })
+  requireWindow().webContents.startDrag({ file: localPath, icon })
 })
 
 // --- IPC: Upload dropped OS files/dirs to remote (with progress, recursive) ---
 ipcMain.handle('sftp:uploadWithProgress', async (e, server: ServerConfig, localPath: string, remotePath: string, uploadId: string) => {
   const stat = fs.statSync(localPath)
+  const totalBytes = stat.isDirectory()
+    ? collectFiles(localPath).reduce((sum, f) => sum + fs.statSync(f).size, 0)
+    : stat.size
 
-  if (stat.isDirectory()) {
-    // Recursive directory upload — collect all files first to show total progress
-    const allFiles = collectFiles(localPath)
-    const totalBytes = allFiles.reduce((s, f) => s + fs.statSync(f).size, 0)
-    let transferred = 0
-
-    const sendProgress = (bytes: number) => {
-      transferred += bytes
-      const pct = totalBytes > 0 ? Math.round((transferred / totalBytes) * 100) : 100
-      e.sender.send('sftp:uploadProgress', uploadId, pct, transferred, totalBytes)
-    }
-
-    const client = await openSftpClient(server)
-    try {
-      await uploadDirRecursive(client.sftp, localPath, remotePath, sendProgress)
-    } finally {
-      client.end()
-    }
-    return
+  let transferred = 0
+  let lastPct = -1
+  const onProgress = (bytes: number) => {
+    transferred += bytes
+    const pct = totalBytes > 0 ? Math.round((transferred / totalBytes) * 100) : 100
+    if (pct === lastPct || e.sender.isDestroyed()) return
+    lastPct = pct
+    e.sender.send('sftp:uploadProgress', uploadId, pct, transferred, totalBytes)
   }
 
-  // Single file upload with progress
-  return new Promise<void>((resolve, reject) => {
-    const { Client } = require('ssh2') as typeof import('ssh2')
-    const client = new Client()
-
-    client.on('ready', () => {
-      client.sftp((err, sftp) => {
-        if (err) { client.end(); return reject(err) }
-
-        const totalBytes = stat.size
-        let transferred = 0
-        let lastPct = -1
-
-        const readStream = fs.createReadStream(localPath)
-        readStream.on('data', (chunk: Buffer) => {
-          transferred += chunk.length
-          const pct = totalBytes > 0 ? Math.round((transferred / totalBytes) * 100) : 100
-          if (pct !== lastPct) {
-            lastPct = pct
-            e.sender.send('sftp:uploadProgress', uploadId, pct, transferred, totalBytes)
-          }
-        })
-
-        const writeStream = sftp.createWriteStream(remotePath)
-        writeStream.on('close', () => { client.end(); resolve() })
-        writeStream.on('error', (err2: Error) => { client.end(); reject(err2) })
-        readStream.pipe(writeStream)
-      })
-    })
-    client.on('error', reject)
-    client.connect(buildSftpConnectConfig(server))
+  await withSftp(server, async sftp => {
+    if (stat.isDirectory()) {
+      await uploadDirRecursive(sftp, localPath, remotePath, onProgress)
+    } else {
+      await uploadFileStream(sftp, localPath, remotePath, onProgress)
+    }
   })
 })
 
@@ -192,62 +196,67 @@ function collectFiles(dir: string): string[] {
   return result
 }
 
-type SftpWrapper = { sftp: import('ssh2').SFTPWrapper; end: () => void }
-
-function openSftpClient(server: ServerConfig): Promise<SftpWrapper> {
+function uploadFileStream(
+  sftp: SFTPWrapper,
+  localPath: string,
+  remotePath: string,
+  onProgress: (bytes: number) => void
+): Promise<void> {
   return new Promise((resolve, reject) => {
-    const { Client } = require('ssh2') as typeof import('ssh2')
-    const client = new Client()
-    client.on('ready', () => {
-      client.sftp((err, sftp) => {
-        if (err) { client.end(); return reject(err) }
-        resolve({ sftp, end: () => client.end() })
-      })
+    const readStream = fs.createReadStream(localPath)
+    const writeStream = sftp.createWriteStream(remotePath)
+    let settled = false
+
+    const fail = (err: Error) => {
+      if (settled) return
+      settled = true
+      readStream.destroy()
+      writeStream.destroy()
+      reject(err)
+    }
+
+    readStream.on('error', fail)
+    writeStream.on('error', fail)
+    readStream.on('data', (chunk: string | Buffer) => onProgress(chunk.length))
+    writeStream.on('close', () => {
+      if (settled) return
+      settled = true
+      resolve()
     })
-    client.on('error', reject)
-    client.connect(buildSftpConnectConfig(server))
+
+    readStream.pipe(writeStream)
   })
 }
 
-function sftpMkdirSafe(sftp: import('ssh2').SFTPWrapper, remotePath: string): Promise<void> {
-  return new Promise(resolve => {
-    sftp.mkdir(remotePath, err => resolve()) // ignore "already exists" errors
+/** mkdir that tolerates an existing directory but not other failures. */
+function ensureRemoteDir(sftp: SFTPWrapper, remotePath: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    sftp.mkdir(remotePath, err => {
+      if (!err) return resolve()
+      sftp.stat(remotePath, (statErr, stats) => {
+        if (!statErr && stats.isDirectory()) return resolve()
+        reject(err)
+      })
+    })
   })
 }
 
 async function uploadDirRecursive(
-  sftp: import('ssh2').SFTPWrapper,
+  sftp: SFTPWrapper,
   localDir: string,
   remoteDir: string,
   onProgress: (bytes: number) => void
 ): Promise<void> {
-  await sftpMkdirSafe(sftp, remoteDir)
+  await ensureRemoteDir(sftp, remoteDir)
 
   for (const entry of fs.readdirSync(localDir)) {
     const localFull = path.join(localDir, entry)
     const remoteFull = remoteDir + '/' + entry
-    const entryStat = fs.statSync(localFull)
 
-    if (entryStat.isDirectory()) {
+    if (fs.statSync(localFull).isDirectory()) {
       await uploadDirRecursive(sftp, localFull, remoteFull, onProgress)
     } else {
-      await new Promise<void>((resolve, reject) => {
-        const readStream = fs.createReadStream(localFull)
-        readStream.on('data', (chunk: Buffer) => onProgress(chunk.length))
-        const writeStream = sftp.createWriteStream(remoteFull)
-        writeStream.on('close', resolve)
-        writeStream.on('error', reject)
-        readStream.pipe(writeStream)
-      })
+      await uploadFileStream(sftp, localFull, remoteFull, onProgress)
     }
   }
-}
-
-function buildSftpConnectConfig(server: ServerConfig): Parameters<import('ssh2').Client['connect']>[0] {
-  const cfg: Parameters<import('ssh2').Client['connect']>[0] = {
-    host: server.host, port: server.port, username: server.username,
-  }
-  if (server.authType === 'password' && server.password) cfg.password = server.password
-  else if (server.authType === 'key' && server.privateKeyPath) cfg.privateKey = fs.readFileSync(server.privateKeyPath)
-  return cfg
 }

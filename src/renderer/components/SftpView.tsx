@@ -62,29 +62,28 @@ export default function SftpView({ server }: Props) {
 
   useEffect(() => {
     let cancelled = false
+    const start = server.initialPath?.trim()
+    if (start) {
+      loadDir(start)
+      return
+    }
     window.api.sftpHomeDir(server)
       .then(home => { if (!cancelled) loadDir(home) })
       .catch(() => { if (!cancelled) loadDir('/') })
     return () => { cancelled = true }
   }, [server.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => {
-    window.api.onUploadProgress((uploadId, pct) => {
-      setUploads(prev => prev.map(u => u.id === uploadId ? { ...u, pct, status: 'uploading' } : u))
-    })
-    return () => window.api.offUploadProgress()
-  }, [])
+  useEffect(() => window.api.onUploadProgress((uploadId, pct) => {
+    setUploads(prev => prev.map(u => u.id === uploadId ? { ...u, pct, status: 'uploading' } : u))
+  }), [])
 
-  useEffect(() => {
-    window.api.onFileChanged((localPath, remotePath, srv) => {
-      if (srv.id !== server.id) return
-      setNotifications(prev => {
-        if (prev.find(n => n.localPath === localPath)) return prev
-        return [...prev, { id: `n-${Date.now()}`, localPath, remotePath, server: srv, filename: remotePath.split('/').pop() ?? remotePath }]
-      })
+  useEffect(() => window.api.onFileChanged((localPath, remotePath, srv) => {
+    if (srv.id !== server.id) return
+    setNotifications(prev => {
+      if (prev.find(n => n.localPath === localPath)) return prev
+      return [...prev, { id: `n-${Date.now()}`, localPath, remotePath, server: srv, filename: remotePath.split('/').pop() ?? remotePath }]
     })
-    return () => window.api.offFileChanged()
-  }, [server.id])
+  }), [server.id])
 
   const loadDir = useCallback(async (p: string) => {
     setLoading(true)
@@ -182,7 +181,8 @@ export default function SftpView({ server }: Props) {
     if (entry.isDirectory) return
     e.preventDefault()
     const fullPath = `${currentPath === '/' ? '' : currentPath}/${entry.filename}`
-    try { await window.api.sftpStartDrag(server, fullPath) } catch {}
+    try { await window.api.sftpStartDrag(server, fullPath) }
+    catch (err: unknown) { setError(err instanceof Error ? err.message : String(err)) }
   }
 
   const handleDragOverPanel = (e: React.DragEvent) => {
@@ -211,12 +211,12 @@ export default function SftpView({ server }: Props) {
 
     const base = uploadTargetPath === '/' ? '' : uploadTargetPath
 
-    // Build file info list
+    // Build file info list — `id` doubles as the upload id the main process reports on
     const fileInfos = files.map(f => ({
+      id: `upload-${Date.now()}-${Math.random().toString(36).slice(2)}`,
       localPath: f.path,
       filename: f.name,
       remotePath: `${base}/${f.name}`,
-      uploadId: `upload-${Date.now()}-${Math.random().toString(36).slice(2)}`,
     }))
 
     // Check all conflicts simultaneously
@@ -225,7 +225,7 @@ export default function SftpView({ server }: Props) {
     )
     const conflicting = fileInfos.filter((_, i) => existsResults[i]).map(f => f.filename)
 
-    let globalChoice: 'replace-all' | 'skip-all' | null = null
+    let globalChoice: BulkConflictChoice | null = null
 
     if (conflicting.length > 0) {
       globalChoice = await new Promise<BulkConflictChoice>(resolve =>
@@ -236,11 +236,10 @@ export default function SftpView({ server }: Props) {
     }
 
     // Decide which files to upload
-    const toUpload = fileInfos.filter((f, i) => {
-      if (!existsResults[i]) return true           // no conflict → upload
-      return globalChoice === 'replace-all'         // conflict → only if replace
-    })
-    const toSkip = fileInfos.filter((f, i) => existsResults[i] && globalChoice === 'skip-all')
+    const toUpload = fileInfos.filter((_, i) =>
+      !existsResults[i] || globalChoice === 'replace-all'
+    )
+    const toSkip = fileInfos.filter((_, i) => existsResults[i] && globalChoice === 'skip-all')
 
     // Add all to queue immediately
     setUploads(prev => [
@@ -253,11 +252,11 @@ export default function SftpView({ server }: Props) {
     await Promise.all(
       toUpload.map(async f => {
         try {
-          await window.api.sftpUploadWithProgress(server, f.localPath, f.remotePath, f.uploadId)
-          setUploads(prev => prev.map(u => u.id === f.uploadId ? { ...u, pct: 100, status: 'done' } : u))
+          await window.api.sftpUploadWithProgress(server, f.localPath, f.remotePath, f.id)
+          setUploads(prev => prev.map(u => u.id === f.id ? { ...u, pct: 100, status: 'done' } : u))
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err)
-          setUploads(prev => prev.map(u => u.id === f.uploadId ? { ...u, status: 'error', error: msg } : u))
+          setUploads(prev => prev.map(u => u.id === f.id ? { ...u, status: 'error', error: msg } : u))
         }
       })
     )
@@ -294,26 +293,14 @@ export default function SftpView({ server }: Props) {
         onClick={() => setListCtxMenu(null)}
         onContextMenu={e => { e.preventDefault(); setListCtxMenu(null) }}
       />
-      <div style={{
-        position: 'fixed', left: listCtxMenu.x, top: listCtxMenu.y,
-        background: 'var(--bg3)', border: '1px solid var(--border)',
-        borderRadius: 8, padding: 4, zIndex: 9999,
-        boxShadow: '0 8px 32px rgba(0,0,0,0.5)', minWidth: 180,
-      }}>
+      <div className="ctx-menu" style={{ position: 'fixed', left: listCtxMenu.x, top: listCtxMenu.y, zIndex: 9999, minWidth: 190 }}>
         {[
           { icon: '📁', label: 'New folder', action: () => { setShowNewDir(true); setListCtxMenu(null) } },
           { icon: '↑', label: 'Upload file', action: () => { handleUpload(); setListCtxMenu(null) } },
           { icon: '↺', label: 'Refresh', action: () => { if (currentPath) loadDir(currentPath); setListCtxMenu(null) } },
         ].map(item => (
-          <button key={item.label} onClick={item.action} style={{
-            display: 'flex', alignItems: 'center', gap: 10,
-            width: '100%', padding: '7px 12px', borderRadius: 5,
-            fontSize: 13, color: 'var(--text)', transition: 'background 0.1s', textAlign: 'left',
-          }}
-            onMouseEnter={e => (e.currentTarget.style.background = 'var(--surface)')}
-            onMouseLeave={e => (e.currentTarget.style.background = '')}
-          >
-            <span style={{ width: 18, textAlign: 'center', flexShrink: 0 }}>{item.icon}</span>
+          <button key={item.label} onClick={item.action} className="ctx-item">
+            <span style={{ width: 18, textAlign: 'center', flexShrink: 0, color: 'var(--text-dim)' }}>{item.icon}</span>
             {item.label}
           </button>
         ))}
@@ -362,10 +349,10 @@ export default function SftpView({ server }: Props) {
       {notifications.length > 0 && (
         <div style={{ padding: '4px 8px', display: 'flex', flexDirection: 'column', gap: 3 }}>
           {notifications.map(n => (
-            <div key={n.id} style={{
-              display: 'flex', alignItems: 'center', gap: 8, padding: '5px 10px',
+            <div key={n.id} className="sftp-notification" style={{
+              display: 'flex', alignItems: 'center', gap: 8, padding: '6px 11px',
               background: 'rgba(224,175,104,0.1)', border: '1px solid rgba(224,175,104,0.25)',
-              borderRadius: 6, fontSize: 12,
+              borderRadius: 'var(--r-md)', fontSize: 12,
             }}>
               <span style={{ color: 'var(--yellow)' }}>⚡</span>
               <span style={{ flex: 1 }}><b>{n.filename}</b> modified locally</span>
@@ -440,7 +427,7 @@ export default function SftpView({ server }: Props) {
           </div>
         )}
         {entries.length > 0 && (
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 80px 140px', padding: '4px 14px', fontSize: 11, color: 'var(--text-dim)', borderBottom: '1px solid var(--border)', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
+          <div className="sftp-head">
             <span>Name</span><span style={{ textAlign: 'right' }}>Size</span><span style={{ textAlign: 'right' }}>Modified</span>
           </div>
         )}
@@ -490,7 +477,7 @@ function UploadRow({ item, onDismiss }: { item: UploadItem; onDismiss: (id: stri
   const label = item.status === 'error' ? `Error: ${item.error}` : item.status === 'skipped' ? 'Skipped' : item.status === 'done' ? 'Done' : `${item.pct}%`
 
   return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '5px 10px', background: 'var(--bg3)', borderRadius: 6, fontSize: 12 }}>
+    <div className="sftp-notification" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 11px', background: 'var(--bg3)', border: '1px solid var(--border)', borderRadius: 'var(--r-md)', fontSize: 12 }}>
       <span style={{ color, width: 16, textAlign: 'center', flexShrink: 0 }}>{icon}</span>
       <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.filename}</span>
       {item.status === 'uploading' && (

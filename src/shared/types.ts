@@ -7,6 +7,10 @@ export interface ServerConfig {
   authType: 'password' | 'key'
   password?: string
   privateKeyPath?: string
+  /** Passphrase for an encrypted private key. */
+  passphrase?: string
+  /** Directory both the shell and the SFTP panel start in. Empty = server default. */
+  initialPath?: string
   color?: string
   group?: string
   createdAt: number
@@ -25,23 +29,33 @@ export interface SftpEntry {
   isDirectory: boolean
 }
 
-export interface IpcChannels {
-  // Servers
-  'servers:list': () => ServerConfig[]
-  'servers:save': (server: ServerConfig) => void
-  'servers:delete': (id: string) => void
+export interface TerminalSize {
+  cols: number
+  rows: number
+}
 
-  // SSH Terminal
-  'ssh:connect': (serverId: string, sessionId: string) => { success: boolean; error?: string }
-  'ssh:disconnect': (sessionId: string) => void
-  'ssh:input': (sessionId: string, data: string) => void
-  'ssh:resize': (sessionId: string, cols: number, rows: number) => void
+export interface SshConnectResult {
+  success: boolean
+  error?: string
+  /** Credentials were rejected — the UI offers a password retry. */
+  authError?: boolean
+  /** The host key was rejected or unverified — retrying with a password will not help. */
+  hostKeyError?: boolean
+}
 
-  // SFTP
-  'sftp:list': (serverId: string, path: string) => SftpEntry[]
-  'sftp:download': (serverId: string, remotePath: string, localPath: string) => void
-  'sftp:upload': (serverId: string, localPath: string, remotePath: string) => void
-  'sftp:mkdir': (serverId: string, path: string) => void
-  'sftp:delete': (serverId: string, path: string) => void
-  'sftp:rename': (serverId: string, oldPath: string, newPath: string) => void
+/** Sent to the renderer when a host key needs the user's decision. */
+export interface HostKeyRequest {
+  promptId: string
+  host: string
+  port: number
+  fingerprint: string
+  /** True when a different key was already trusted for this host. */
+  changed: boolean
+  knownFingerprint?: string
+}
+
+export interface KnownHostEntry {
+  id: string
+  fingerprint: string
+  addedAt: number
 }

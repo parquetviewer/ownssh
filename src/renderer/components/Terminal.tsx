@@ -3,7 +3,7 @@ import { Terminal as XTerm } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import '@xterm/xterm/css/xterm.css'
-import { ServerConfig } from '../../shared/types'
+import { ServerConfig, TerminalSize } from '../../shared/types'
 
 interface Props {
   server: ServerConfig
@@ -20,25 +20,33 @@ export default function Terminal({ server, sessionId }: Props) {
   const [errorMsg, setErrorMsg] = useState('')
   const [passwordInput, setPasswordInput] = useState('')
   const [retrying, setRetrying] = useState(false)
+  const [size, setSize] = useState<TerminalSize | null>(null)
 
   useEffect(() => {
     const term = new XTerm({
       theme: {
-        background: '#0d0d0d',
-        foreground: '#c0caf5',
-        cursor: '#c0caf5',
-        selectionBackground: '#364a82',
+        background: '#0d0d12',
+        foreground: '#c8d3f5',
+        cursor: '#7aa2f7',
+        cursorAccent: '#0d0d12',
+        selectionBackground: 'rgba(122,162,247,0.28)',
         black: '#15161e', red: '#f7768e', green: '#9ece6a', yellow: '#e0af68',
         blue: '#7aa2f7', magenta: '#bb9af7', cyan: '#7dcfff', white: '#a9b1d6',
         brightBlack: '#414868', brightRed: '#f7768e', brightGreen: '#9ece6a',
         brightYellow: '#e0af68', brightBlue: '#7aa2f7', brightMagenta: '#bb9af7',
         brightCyan: '#7dcfff', brightWhite: '#c0caf5',
       },
-      fontFamily: '"Cascadia Code", "Fira Code", "JetBrains Mono", monospace',
+      fontFamily: '"Cascadia Code", "JetBrains Mono", "Fira Code", "SF Mono", Menlo, Consolas, monospace',
       fontSize: 13,
-      lineHeight: 1.4,
+      fontWeight: 400,
+      fontWeightBold: 600,
+      lineHeight: 1.35,
+      letterSpacing: 0,
       cursorBlink: true,
-      allowTransparency: true,
+      cursorStyle: 'bar',
+      cursorWidth: 2,
+      scrollback: 5000,
+      allowTransparency: false,
     })
 
     const fit = new FitAddon()
@@ -47,10 +55,28 @@ export default function Terminal({ server, sessionId }: Props) {
     termRef.current = term
     fitRef.current = fit
 
-    if (containerRef.current) {
-      term.open(containerRef.current)
+    if (containerRef.current) term.open(containerRef.current)
+
+    let disposed = false
+
+    // Measures the container and pushes the size to the remote pty. Returns null
+    // while there is nothing usable to measure yet — right after open() the font
+    // metrics are not ready, and a pty left at the default 80x24 makes
+    // full-screen programs (btop, htop, vim) draw into a corner.
+    const syncSize = (): TerminalSize | null => {
+      if (disposed) return null
+      const dims = fit.proposeDimensions()
+      if (!dims || !Number.isFinite(dims.cols) || !Number.isFinite(dims.rows)) return null
+      if (dims.cols < 2 || dims.rows < 2) return null
       fit.fit()
+      window.api.sshResize(sessionId, dims.cols, dims.rows)
+      setSize({ cols: dims.cols, rows: dims.rows })
+      return { cols: dims.cols, rows: dims.rows }
     }
+
+    const initialSize = syncSize()
+    const raf = requestAnimationFrame(() => syncSize())
+    document.fonts?.ready.then(() => syncSize())
 
     term.onData(data => window.api.sshInput(sessionId, data))
 
@@ -91,21 +117,20 @@ export default function Terminal({ server, sessionId }: Props) {
       }
     }
 
-    window.api.onSshData(handleData)
-    window.api.onSshClose(handleClose)
+    const offSshData = window.api.onSshData(handleData)
+    const offSshClose = window.api.onSshClose(handleClose)
 
-    const ro = new ResizeObserver(() => {
-      fit.fit()
-      const dims = fit.proposeDimensions()
-      if (dims) window.api.sshResize(sessionId, dims.cols, dims.rows)
-    })
+    const ro = new ResizeObserver(() => syncSize())
     if (containerRef.current) ro.observe(containerRef.current)
 
-    window.api.sshConnect(server, sessionId).then(result => {
+    window.api.sshConnect(server, sessionId, initialSize ?? undefined).then(result => {
       if (result.success) {
         setStatus('connected')
-        const dims = fit.proposeDimensions()
-        if (dims) window.api.sshResize(sessionId, dims.cols, dims.rows)
+        syncSize()
+      } else if (result.hostKeyError) {
+        setStatus('error')
+        setErrorMsg('Host key not trusted')
+        term.write('\r\n\x1b[31m[Host key not trusted — connection refused]\x1b[0m\r\n')
       } else if (result.authError) {
         setStatus('auth-error')
         setErrorMsg(result.error ?? 'Authentication failed')
@@ -118,8 +143,11 @@ export default function Terminal({ server, sessionId }: Props) {
     })
 
     return () => {
+      disposed = true
+      cancelAnimationFrame(raf)
       ro.disconnect()
-      window.api.offSshListeners()
+      offSshData()
+      offSshClose()
       window.api.sshDisconnect(sessionId)
       term.dispose()
     }
@@ -130,12 +158,13 @@ export default function Terminal({ server, sessionId }: Props) {
     if (!passwordInput || retrying) return
     setRetrying(true)
     termRef.current?.write('\r\n\x1b[33m[Retrying with new password...]\x1b[0m\r\n')
-    const result = await window.api.sshConnectWithPassword(server, passwordInput, sessionId)
+    const dims = fitRef.current?.proposeDimensions()
+    const size = dims ? { cols: dims.cols, rows: dims.rows } : undefined
+    const result = await window.api.sshConnectWithPassword(server, passwordInput, sessionId, size)
     if (result.success) {
       setStatus('connected')
       setPasswordInput('')
-      const dims = fitRef.current?.proposeDimensions()
-      if (dims) window.api.sshResize(sessionId, dims.cols, dims.rows)
+      if (size) window.api.sshResize(sessionId, size.cols, size.rows)
     } else if (result.authError) {
       setErrorMsg('Wrong password, try again')
       termRef.current?.write('\r\n\x1b[31m[Wrong password]\x1b[0m\r\n')
@@ -150,16 +179,16 @@ export default function Terminal({ server, sessionId }: Props) {
 
   return (
     <div className="terminal-view">
-      <div style={{
-        display: 'flex', alignItems: 'center', gap: 8,
-        padding: '4px 12px', background: 'var(--bg2)',
-        borderBottom: '1px solid var(--border)', fontSize: 12, color: 'var(--text-dim)',
-        flexShrink: 0,
-      }}>
+      <div className="term-header">
         <div className={`status-dot ${dotClass}`} />
-        <span>{server.username}@{server.host}:{server.port}</span>
+        <span className="term-target">{server.username}@{server.host}:{server.port}</span>
         {status === 'error' && <span style={{ color: 'var(--red)' }}>— {errorMsg}</span>}
-        {status === 'disconnected' && <span style={{ color: 'var(--text-dim)' }}>— disconnected</span>}
+        {status === 'disconnected' && <span>— disconnected</span>}
+        {size && (
+          <span style={{ marginLeft: 'auto', fontFamily: 'var(--font-mono)', fontSize: 10.5, opacity: 0.75 }}>
+            {size.cols}×{size.rows}
+          </span>
+        )}
       </div>
 
       {/* Auth error: inline password prompt */}

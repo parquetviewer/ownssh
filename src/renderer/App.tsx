@@ -1,14 +1,28 @@
 import { useState, useEffect, useCallback } from 'react'
-import { ServerConfig } from '../shared/types'
+import { ServerConfig, HostKeyRequest } from '../shared/types'
 import { usePaneStore, TabType } from './store/usePaneStore'
 import Sidebar from './components/Sidebar'
 import PaneLayout from './components/PaneLayout'
+import HostKeyPrompt from './components/HostKeyPrompt'
 
 export default function App() {
   const [servers, setServers] = useState<ServerConfig[]>([])
+  const [hostKeyRequests, setHostKeyRequests] = useState<HostKeyRequest[]>([])
 
   useEffect(() => {
     window.api.listServers().then(setServers)
+  }, [])
+
+  // Host key decisions arrive from main and block their connection until answered.
+  useEffect(() => window.api.onHostKeyPrompt(request => {
+    setHostKeyRequests(prev =>
+      prev.some(r => r.promptId === request.promptId) ? prev : [...prev, request]
+    )
+  }), [])
+
+  const answerHostKey = useCallback((promptId: string, trust: boolean) => {
+    window.api.hostKeyRespond(promptId, trust)
+    setHostKeyRequests(prev => prev.filter(r => r.promptId !== promptId))
   }, [])
 
   const saveServer = async (server: ServerConfig) => {
@@ -78,6 +92,10 @@ export default function App() {
           onOpenCompanion={handleOpenCompanion}
         />
       </div>
+
+      {hostKeyRequests[0] && (
+        <HostKeyPrompt request={hostKeyRequests[0]} onAnswer={answerHostKey} />
+      )}
     </div>
   )
 }

@@ -21,6 +21,8 @@ export default function ServerForm({ initial, onSave, onClose }: Props) {
     authType: 'password',
     password: '',
     privateKeyPath: '',
+    passphrase: '',
+    initialPath: '',
     color: randomColor(),
     ...initial,
   })
@@ -40,6 +42,8 @@ export default function ServerForm({ initial, onSave, onClose }: Props) {
       authType: form.authType ?? 'password',
       password: form.password,
       privateKeyPath: form.privateKeyPath,
+      passphrase: form.passphrase,
+      initialPath: form.initialPath?.trim(),
       color: form.color ?? randomColor(),
       createdAt: initial?.createdAt ?? Date.now(),
       updatedAt: Date.now(),
@@ -93,6 +97,15 @@ export default function ServerForm({ initial, onSave, onClose }: Props) {
           </div>
 
           <div className="form-group">
+            <label>Start Directory <span style={{ textTransform: 'none' }}>(optional)</span></label>
+            <input
+              value={form.initialPath}
+              onChange={e => set('initialPath', e.target.value)}
+              placeholder="/root"
+            />
+          </div>
+
+          <div className="form-group">
             <label>Auth Type</label>
             <select
               value={form.authType}
@@ -114,14 +127,25 @@ export default function ServerForm({ initial, onSave, onClose }: Props) {
               />
             </div>
           ) : (
-            <div className="form-group">
-              <label>Private Key Path</label>
-              <input
-                value={form.privateKeyPath}
-                onChange={e => set('privateKeyPath', e.target.value)}
-                placeholder="~/.ssh/id_rsa"
-              />
-            </div>
+            <>
+              <div className="form-group">
+                <label>Private Key Path</label>
+                <input
+                  value={form.privateKeyPath}
+                  onChange={e => set('privateKeyPath', e.target.value)}
+                  placeholder="~/.ssh/id_rsa"
+                />
+              </div>
+              <div className="form-group">
+                <label>Key Passphrase <span style={{ textTransform: 'none' }}>(if encrypted)</span></label>
+                <input
+                  type="password"
+                  value={form.passphrase}
+                  onChange={e => set('passphrase', e.target.value)}
+                  placeholder="••••••••"
+                />
+              </div>
+            </>
           )}
 
           <div className="form-group">

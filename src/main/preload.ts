@@ -1,5 +1,16 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import { ServerConfig, SftpEntry } from '../shared/types'
+import { ServerConfig, SftpEntry, SshConnectResult, HostKeyRequest, KnownHostEntry, TerminalSize } from '../shared/types'
+
+/**
+ * Subscribes to a main→renderer channel and returns an unsubscribe function.
+ * Never use removeAllListeners here: several panes listen on the same channel
+ * and would take each other's listeners down.
+ */
+function subscribe<A extends unknown[]>(channel: string, cb: (...args: A) => void): () => void {
+  const handler = (_e: Electron.IpcRendererEvent, ...args: unknown[]) => cb(...(args as A))
+  ipcRenderer.on(channel, handler)
+  return () => { ipcRenderer.removeListener(channel, handler) }
+}
 
 contextBridge.exposeInMainWorld('api', {
   // Servers
@@ -8,24 +19,27 @@ contextBridge.exposeInMainWorld('api', {
   deleteServer: (id: string): Promise<void> => ipcRenderer.invoke('servers:delete', id),
 
   // SSH Terminal
-  sshConnect: (server: ServerConfig, sessionId: string) =>
-    ipcRenderer.invoke('ssh:connect', server, sessionId),
-  sshConnectWithPassword: (server: ServerConfig, password: string, sessionId: string) =>
-    ipcRenderer.invoke('ssh:connectWithPassword', server, password, sessionId),
+  sshConnect: (server: ServerConfig, sessionId: string, size?: TerminalSize): Promise<SshConnectResult> =>
+    ipcRenderer.invoke('ssh:connect', server, sessionId, size),
+  sshConnectWithPassword: (server: ServerConfig, password: string, sessionId: string, size?: TerminalSize): Promise<SshConnectResult> =>
+    ipcRenderer.invoke('ssh:connectWithPassword', server, password, sessionId, size),
   sshDisconnect: (sessionId: string) => ipcRenderer.invoke('ssh:disconnect', sessionId),
   sshInput: (sessionId: string, data: string) => ipcRenderer.send('ssh:input', sessionId, data),
   sshResize: (sessionId: string, cols: number, rows: number) =>
     ipcRenderer.send('ssh:resize', sessionId, cols, rows),
-  onSshData: (cb: (sessionId: string, data: string) => void) => {
-    ipcRenderer.on('ssh:data', (_e, sessionId, data) => cb(sessionId, data))
-  },
-  onSshClose: (cb: (sessionId: string) => void) => {
-    ipcRenderer.on('ssh:close', (_e, sessionId) => cb(sessionId))
-  },
-  offSshListeners: () => {
-    ipcRenderer.removeAllListeners('ssh:data')
-    ipcRenderer.removeAllListeners('ssh:close')
-  },
+  onSshData: (cb: (sessionId: string, data: string) => void) =>
+    subscribe<[string, string]>('ssh:data', cb),
+  onSshClose: (cb: (sessionId: string) => void) =>
+    subscribe<[string]>('ssh:close', cb),
+
+  // Host keys
+  onHostKeyPrompt: (cb: (request: HostKeyRequest) => void) =>
+    subscribe<[HostKeyRequest]>('ssh:hostKeyPrompt', cb),
+  hostKeyRespond: (promptId: string, trust: boolean): Promise<void> =>
+    ipcRenderer.invoke('ssh:hostKeyResponse', promptId, trust),
+  listKnownHosts: (): Promise<KnownHostEntry[]> => ipcRenderer.invoke('ssh:knownHosts'),
+  forgetHost: (host: string, port: number): Promise<void> =>
+    ipcRenderer.invoke('ssh:forgetHost', host, port),
 
   // SFTP
   sftpHomeDir: (server: ServerConfig): Promise<string> =>
@@ -52,10 +66,8 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.invoke('file:uploadAtomic', server, localPath, remotePath),
   fileStopWatch: (localPath: string): Promise<void> =>
     ipcRenderer.invoke('file:stopWatch', localPath),
-  onFileChanged: (cb: (localPath: string, remotePath: string, server: ServerConfig) => void) => {
-    ipcRenderer.on('file:changed', (_e, localPath, remotePath, server) => cb(localPath, remotePath, server))
-  },
-  offFileChanged: () => ipcRenderer.removeAllListeners('file:changed'),
+  onFileChanged: (cb: (localPath: string, remotePath: string, server: ServerConfig) => void) =>
+    subscribe<[string, string, ServerConfig]>('file:changed', cb),
 
   // Drag SFTP → OS
   sftpStartDrag: (server: ServerConfig, remotePath: string): Promise<void> =>
@@ -64,8 +76,6 @@ contextBridge.exposeInMainWorld('api', {
   // Upload with progress
   sftpUploadWithProgress: (server: ServerConfig, localPath: string, remotePath: string, uploadId: string): Promise<void> =>
     ipcRenderer.invoke('sftp:uploadWithProgress', server, localPath, remotePath, uploadId),
-  onUploadProgress: (cb: (uploadId: string, pct: number, transferred: number, total: number) => void) => {
-    ipcRenderer.on('sftp:uploadProgress', (_e, uploadId, pct, transferred, total) => cb(uploadId, pct, transferred, total))
-  },
-  offUploadProgress: () => ipcRenderer.removeAllListeners('sftp:uploadProgress'),
+  onUploadProgress: (cb: (uploadId: string, pct: number, transferred: number, total: number) => void) =>
+    subscribe<[string, number, number, number]>('sftp:uploadProgress', cb),
 })
