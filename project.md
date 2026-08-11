@@ -31,7 +31,7 @@ npm run build      # typecheck → vite (dist/renderer) → tsc main (dist/main)
 npm run dist       # build + electron-builder → release/
 ```
 
-`build.bat` — то же для Windows: просит админа, чистит кэш winCodeSign, собирает, открывает `release\`.
+`build.bat` — сборка и упаковка под Windows одним файлом, права администратора не нужны. Если electron-builder спотыкается на распаковке winCodeSign (в его архиве лежат macOS-симлинки, которые Windows не создаёт без отдельной привилегии), скрипт распаковывает пакет сам и повторяет попытку. На выходе `release\OwnSSH 1.0.0.exe` (портативный) и zip.
 
 Оба tsconfig держать зелёными: vite сам типы не проверяет, без `npm run typecheck` ошибки уезжают в рантайм.
 
