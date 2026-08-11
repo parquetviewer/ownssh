@@ -31,16 +31,36 @@
     ],
     "win": {
       "target": [
-        { "target": "portable", "arch": ["x64"] },
-        { "target": "zip",      "arch": ["x64"] }
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64"
+          ]
+        }
       ],
       "icon": "assets/icon.png",
       "requestedExecutionLevel": "asInvoker"
     },
     "mac": {
       "target": [
-        { "target": "dmg", "arch": ["arm64"] },
-        { "target": "zip", "arch": ["arm64"] }
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "arm64"
+          ]
+        }
       ],
       "icon": "assets/icon.png",
       "category": "public.app-category.developer-tools",
@@ -70,5 +90,8 @@
     "@xterm/xterm": "^6.0.0",
     "electron-store": "^8.2.0",
     "ssh2": "^1.17.0"
+  },
+  "allowScripts": {
+    "electron@28.3.3": true
   }
 }
