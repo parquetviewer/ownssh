@@ -1,8 +1,10 @@
-import React, { useState, useRef } from 'react'
+import React, { useState, useRef, useMemo } from 'react'
 import { ServerConfig } from '../../shared/types'
 
 interface Props {
   initial?: Partial<ServerConfig>
+  /** Existing list, used to spot a card for the same server. */
+  servers: ServerConfig[]
   onSave: (s: ServerConfig) => void
   onClose: () => void
 }
@@ -101,7 +103,7 @@ function CopyIcon() {
   )
 }
 
-export default function ServerForm({ initial, onSave, onClose }: Props) {
+export default function ServerForm({ initial, servers, onSave, onClose }: Props) {
   const [form, setForm] = useState<Partial<ServerConfig>>({
     name: '',
     host: '',
@@ -118,6 +120,22 @@ export default function ServerForm({ initial, onSave, onClose }: Props) {
 
   const set = (k: keyof ServerConfig, v: unknown) =>
     setForm(prev => ({ ...prev, [k]: v }))
+
+  // Same host, port and user means the same machine — most likely the card was
+  // already added on the other device and arrived through sync. Two cards are
+  // legitimate (different start directories, say), so this only warns.
+  const duplicate = useMemo(() => {
+    const host = (form.host ?? '').trim().toLowerCase()
+    const username = (form.username ?? '').trim()
+    const port = form.port ?? 22
+    if (!host || !username) return null
+    return servers.find(s =>
+      s.id !== initial?.id &&
+      s.host.trim().toLowerCase() === host &&
+      s.username.trim() === username &&
+      s.port === port
+    ) ?? null
+  }, [servers, form.host, form.username, form.port, initial?.id])
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
@@ -255,9 +273,30 @@ export default function ServerForm({ initial, onSave, onClose }: Props) {
             </div>
           </div>
 
+          {duplicate && (
+            <div style={{
+              display: 'flex', gap: 9, alignItems: 'flex-start',
+              padding: '9px 11px', marginTop: 4,
+              fontSize: 12, lineHeight: 1.5,
+              color: 'var(--yellow)', background: 'rgba(224,175,104,0.09)',
+              border: '1px solid rgba(224,175,104,0.25)', borderRadius: 'var(--r-md)',
+            }}>
+              <span style={{ flexShrink: 0 }}>⚠</span>
+              <span>
+                <b>{duplicate.name}</b> already points at{' '}
+                <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5 }}>
+                  {duplicate.username}@{duplicate.host}:{duplicate.port}
+                </span>
+                . Saving this adds a second card for the same machine.
+              </span>
+            </div>
+          )}
+
           <div className="form-actions">
             <button type="button" className="btn" onClick={onClose}>Cancel</button>
-            <button type="submit" className="btn btn-primary">Save</button>
+            <button type="submit" className="btn btn-primary">
+              {duplicate ? 'Save anyway' : 'Save'}
+            </button>
           </div>
         </form>
       </div>

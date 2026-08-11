@@ -189,6 +189,7 @@ export default function Sidebar({ servers, activeServerId, onOpenTab, onSaveServ
       {(formOpen || editServer) && (
         <ServerForm
           initial={editServer ?? undefined}
+          servers={servers}
           onSave={s => { onSaveServer(s); setFormOpen(false); setEditServer(null) }}
           onClose={() => { setFormOpen(false); setEditServer(null) }}
         />
