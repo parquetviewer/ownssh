@@ -4,6 +4,7 @@ import fs from 'fs'
 import { SFTPWrapper } from 'ssh2'
 import { ServerConfig, TerminalSize } from '../shared/types'
 import { getServers, saveServer, deleteServer } from './store'
+import { initVault } from './vault'
 import {
   connectSSH, connectSSHWithPassword, disconnectSSH, disconnectAllSessions, forgetSession, writeSSH, resizeSSH,
   sftpList, sftpStat, sftpDownload, sftpUpload, sftpMkdir, sftpDelete, sftpRename,
@@ -53,6 +54,19 @@ function createWindow() {
 
 app.whenReady().then(() => {
   isDev = process.env.NODE_ENV === 'development' || !app.isPackaged
+
+  try {
+    initVault()
+  } catch (err) {
+    // Without the vault every credential read fails — say so once, loudly.
+    dialog.showErrorBox(
+      'OwnSSH cannot open its storage',
+      `${err instanceof Error ? err.message : String(err)}\n\n` +
+      'Saved servers are unavailable. The encrypted vault lives in:\n' +
+      app.getPath('userData')
+    )
+  }
+
   createWindow()
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()

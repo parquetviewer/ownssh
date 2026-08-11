@@ -1,31 +1,25 @@
-import ElectronStore from 'electron-store'
 import { ServerConfig } from '../shared/types'
+import { getVault, setVault } from './vault'
 
-interface StoreSchema {
-  servers: ServerConfig[]
-}
-
-const store = new ElectronStore<StoreSchema>({
-  defaults: { servers: [] },
-  encryptionKey: 'ownssh-secret-key-v1',
-})
+// Thin CRUD over the encrypted vault — see vault.ts for how it is stored.
 
 export function getServers(): ServerConfig[] {
-  return store.get('servers')
+  return getVault().servers
 }
 
 export function saveServer(server: ServerConfig): void {
-  const servers = getServers()
+  const vault = getVault()
+  const servers = [...vault.servers]
   const idx = servers.findIndex(s => s.id === server.id)
   if (idx >= 0) {
     servers[idx] = server
   } else {
     servers.push(server)
   }
-  store.set('servers', servers)
+  setVault({ ...vault, servers })
 }
 
 export function deleteServer(id: string): void {
-  const servers = getServers().filter(s => s.id !== id)
-  store.set('servers', servers)
+  const vault = getVault()
+  setVault({ ...vault, servers: vault.servers.filter(s => s.id !== id) })
 }
