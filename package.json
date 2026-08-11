@@ -34,6 +34,7 @@
         { "target": "portable", "arch": ["x64"] },
         { "target": "zip",      "arch": ["x64"] }
       ],
+      "icon": "assets/icon.png",
       "requestedExecutionLevel": "asInvoker"
     },
     "mac": {
@@ -41,8 +42,9 @@
         { "target": "dmg", "arch": ["arm64"] },
         { "target": "zip", "arch": ["arm64"] }
       ],
+      "icon": "assets/icon.png",
       "category": "public.app-category.developer-tools",
-      "identity": null
+      "identity": "-"
     }
   },
   "devDependencies": {
