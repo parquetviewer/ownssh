@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useState, useRef } from 'react'
 import { ServerConfig } from '../../shared/types'
 
 interface Props {
@@ -10,6 +10,95 @@ interface Props {
 function randomColor() {
   const colors = ['#7aa2f7', '#bb9af7', '#9ece6a', '#e0af68', '#7dcfff', '#f7768e', '#ff9e64']
   return colors[Math.floor(Math.random() * colors.length)]
+}
+
+/** Password field you can actually read back: reveal and copy without retyping. */
+function SecretInput({ value, onChange, placeholder }: {
+  value: string
+  onChange: (value: string) => void
+  placeholder?: string
+}) {
+  const [shown, setShown] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  const copy = async () => {
+    if (!value) return
+    try {
+      await navigator.clipboard.writeText(value)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1200)
+    } catch {
+      // Clipboard refused (no focus, no permission) — reveal and select instead
+      // of a click that appears to do nothing
+      setShown(true)
+      inputRef.current?.select()
+    }
+  }
+
+  return (
+    <div style={{ position: 'relative' }}>
+      <input
+        ref={inputRef}
+        type={shown ? 'text' : 'password'}
+        value={value}
+        onChange={e => onChange(e.target.value)}
+        placeholder={placeholder}
+        style={{ paddingRight: 62, fontFamily: shown ? 'var(--font-mono)' : undefined }}
+      />
+      <div style={{
+        position: 'absolute', right: 4, top: '50%', transform: 'translateY(-50%)',
+        display: 'flex', gap: 1,
+      }}>
+        <button
+          type="button"
+          className="btn-icon"
+          style={{ width: 26, height: 26, color: copied ? 'var(--green)' : undefined }}
+          title={copied ? 'Copied' : 'Copy to clipboard'}
+          onClick={copy}
+          disabled={!value}
+        >
+          {copied ? '✓' : <CopyIcon />}
+        </button>
+        <button
+          type="button"
+          className="btn-icon"
+          style={{ width: 26, height: 26 }}
+          title={shown ? 'Hide' : 'Show'}
+          onClick={() => setShown(s => !s)}
+        >
+          {shown ? <EyeOffIcon /> : <EyeIcon />}
+        </button>
+      </div>
+    </div>
+  )
+}
+
+function EyeIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
+      <path d="M1.2 8s2.4-4.4 6.8-4.4S14.8 8 14.8 8s-2.4 4.4-6.8 4.4S1.2 8 1.2 8Z" stroke="currentColor" strokeWidth="1.3"/>
+      <circle cx="8" cy="8" r="2" stroke="currentColor" strokeWidth="1.3"/>
+    </svg>
+  )
+}
+
+function EyeOffIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
+      <path d="M1.2 8s2.4-4.4 6.8-4.4c1.2 0 2.2.3 3.1.8M14.8 8s-2.4 4.4-6.8 4.4c-1.2 0-2.2-.3-3.1-.8" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round"/>
+      <path d="M2.5 13.5 13.5 2.5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round"/>
+    </svg>
+  )
+}
+
+function CopyIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+      <rect x="5.6" y="5.6" width="8.4" height="8.4" rx="1.6" stroke="currentColor" strokeWidth="1.3"/>
+      <path d="M10.4 5.6V3.6A1.6 1.6 0 0 0 8.8 2H3.6A1.6 1.6 0 0 0 2 3.6v5.2a1.6 1.6 0 0 0 1.6 1.6h2" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round"/>
+    </svg>
+  )
 }
 
 export default function ServerForm({ initial, onSave, onClose }: Props) {
@@ -119,10 +208,9 @@ export default function ServerForm({ initial, onSave, onClose }: Props) {
           {form.authType === 'password' ? (
             <div className="form-group">
               <label>Password</label>
-              <input
-                type="password"
-                value={form.password}
-                onChange={e => set('password', e.target.value)}
+              <SecretInput
+                value={form.password ?? ''}
+                onChange={v => set('password', v)}
                 placeholder="••••••••"
               />
             </div>
@@ -138,10 +226,9 @@ export default function ServerForm({ initial, onSave, onClose }: Props) {
               </div>
               <div className="form-group">
                 <label>Key Passphrase <span style={{ textTransform: 'none' }}>(if encrypted)</span></label>
-                <input
-                  type="password"
-                  value={form.passphrase}
-                  onChange={e => set('passphrase', e.target.value)}
+                <SecretInput
+                  value={form.passphrase ?? ''}
+                  onChange={v => set('passphrase', v)}
                   placeholder="••••••••"
                 />
               </div>
