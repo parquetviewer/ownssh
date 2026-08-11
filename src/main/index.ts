@@ -4,8 +4,9 @@ import fs from 'fs'
 import { SFTPWrapper } from 'ssh2'
 import { ServerConfig, TerminalSize } from '../shared/types'
 import { getServers, saveServer, deleteServer } from './store'
-import { initVault, getIdentity, exportRootKey, adoptRootKey } from './vault'
+import { initVault, getIdentity, exportRootKey, adoptRootKey, getSyncState, updateSyncState } from './vault'
 import { encodePairing, decodePairing } from './pairing'
+import { syncNow, isSyncConfigured } from './sync'
 import {
   connectSSH, connectSSHWithPassword, disconnectSSH, disconnectAllSessions, forgetSession, writeSSH, resizeSSH,
   sftpList, sftpStat, sftpDownload, sftpUpload, sftpMkdir, sftpDelete, sftpRename,
@@ -15,9 +16,12 @@ import { withSftp, closeAllConnections } from './ssh-pool'
 import { setPromptWindow, resolveHostKeyRequest, listKnownHosts, forgetHost } from './known-hosts'
 import { openRemoteFile, uploadFileAtomic, stopWatching, cleanupAllWatchers, getTempDir } from './file-watcher'
 
+const SYNC_POLL_MS = 5 * 60 * 1000
+
 let isDev = process.env.NODE_ENV === 'development'
 
 let win: BrowserWindow | null = null
+let syncTimer: NodeJS.Timeout | undefined
 
 function requireWindow(): BrowserWindow {
   if (!win || win.isDestroyed()) throw new Error('Application window is not available')
@@ -41,6 +45,7 @@ function createWindow() {
   })
 
   setPromptWindow(win)
+  win.on('focus', () => scheduleSync(500))
   win.on('closed', () => {
     win = null
     setPromptWindow(null)
@@ -72,6 +77,10 @@ app.whenReady().then(() => {
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
+
+  // Catch up shortly after launch, then poll slowly for other devices' writes
+  scheduleSync(1500)
+  setInterval(() => scheduleSync(0), SYNC_POLL_MS)
 })
 
 function shutdown() {
@@ -89,8 +98,14 @@ app.on('before-quit', shutdown)
 
 // --- IPC: Servers ---
 ipcMain.handle('servers:list', () => getServers())
-ipcMain.handle('servers:save', (_e, server: ServerConfig) => saveServer(server))
-ipcMain.handle('servers:delete', (_e, id: string) => deleteServer(id))
+ipcMain.handle('servers:save', (_e, server: ServerConfig) => {
+  saveServer(server)
+  scheduleSync(2000)
+})
+ipcMain.handle('servers:delete', (_e, id: string) => {
+  deleteServer(id)
+  scheduleSync(2000)
+})
 
 // --- IPC: SSH Terminal ---
 ipcMain.handle('ssh:connect', (_e, server: ServerConfig, sessionId: string, size?: TerminalSize) =>
@@ -107,6 +122,37 @@ ipcMain.on('ssh:input', (_e, sessionId: string, data: string) => writeSSH(sessio
 ipcMain.on('ssh:resize', (_e, sessionId: string, cols: number, rows: number) =>
   resizeSSH(sessionId, cols, rows)
 )
+
+// --- IPC: Sync ---
+ipcMain.handle('sync:state', () => {
+  const state = getSyncState()
+  return { ...state, deviceCount: Object.keys(state.peers).length + 1 }
+})
+ipcMain.handle('sync:setTarget', (_e, serverId: string | null, remotePath: string) => {
+  updateSyncState({ target: serverId ? { serverId, remotePath } : undefined })
+})
+ipcMain.handle('sync:now', async () => {
+  try {
+    const result = await syncNow()
+    win?.webContents.send('servers:changed')
+    return result
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    updateSyncState({ lastError: message })
+    throw err
+  }
+})
+
+/** Debounced push after local changes, plus a slow poll for remote ones. */
+function scheduleSync(delayMs: number): void {
+  if (!isSyncConfigured()) return
+  clearTimeout(syncTimer)
+  syncTimer = setTimeout(() => {
+    syncNow()
+      .then(() => win?.webContents.send('servers:changed'))
+      .catch(err => console.error('[sync]', err))
+  }, delayMs)
+}
 
 // --- IPC: Device pairing ---
 ipcMain.handle('sync:device', () => getIdentity())

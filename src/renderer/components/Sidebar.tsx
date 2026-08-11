@@ -195,7 +195,7 @@ export default function Sidebar({ servers, activeServerId, onOpenTab, onSaveServ
       )}
 
       {syncOpen && (
-        <SyncSettings onClose={() => setSyncOpen(false)} onServersChanged={onReloadServers} />
+        <SyncSettings servers={servers} onClose={() => setSyncOpen(false)} onServersChanged={onReloadServers} />
       )}
     </aside>
   )

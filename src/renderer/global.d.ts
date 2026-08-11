@@ -1,4 +1,7 @@
-import { ServerConfig, SftpEntry, SshConnectResult, HostKeyRequest, KnownHostEntry, TerminalSize, DeviceInfo } from '../shared/types'
+import {
+  ServerConfig, SftpEntry, SshConnectResult, HostKeyRequest, KnownHostEntry,
+  TerminalSize, DeviceInfo, SyncStatus, SyncResult,
+} from '../shared/types'
 
 // Mirror of the contextBridge surface in src/main/preload.ts — keep both in sync.
 // Every on*() subscription returns its own unsubscribe function.
@@ -19,6 +22,11 @@ declare global {
       sshResize(sessionId: string, cols: number, rows: number): void
       onSshData(cb: (sessionId: string, data: string) => void): () => void
       onSshClose(cb: (sessionId: string) => void): () => void
+
+      syncState(): Promise<SyncStatus>
+      syncSetTarget(serverId: string | null, remotePath: string): Promise<void>
+      syncRun(): Promise<SyncResult>
+      onServersChanged(cb: () => void): () => void
 
       syncDevice(): Promise<DeviceInfo>
       syncPairingCode(): Promise<string>

@@ -5,6 +5,7 @@ import path from 'path'
 import ElectronStore from 'electron-store'
 import { ServerConfig } from '../shared/types'
 import { generateRootKey, generateDeviceId, deriveKey, seal, open } from './vault-crypto'
+import { Records, LocalSecrets, recordsFromServers, secretsFromServers } from './sync-model'
 
 // Encrypted storage for everything secret the app keeps: server credentials
 // today, sync state later.
@@ -29,12 +30,52 @@ export interface DeviceIdentity {
   seq: number
 }
 
+export interface SyncTarget {
+  /** Id of a saved server whose SFTP holds the exchanged files. */
+  serverId: string
+  remotePath: string
+}
+
+export interface PeerState {
+  lastSeq: number
+  lastWrittenAt: number
+}
+
+export interface SyncState {
+  target?: SyncTarget
+  /** Highest seq seen per peer device — an older file is a rollback. */
+  peers: Record<string, PeerState>
+  lastSyncAt?: number
+  lastError?: string
+}
+
 export interface VaultData {
+  schema: 2
+  records: Records
+  /** Per-machine key paths and passphrases; never leave this device. */
+  secrets: Record<string, LocalSecrets>
+  sync: SyncState
+}
+
+/** Shape written before sync existed. */
+interface VaultDataV1 {
   schema: 1
   servers: ServerConfig[]
 }
 
-const EMPTY: VaultData = { schema: 1, servers: [] }
+const EMPTY: VaultData = { schema: 2, records: {}, secrets: {}, sync: { peers: {} } }
+
+function upgrade(data: VaultData | VaultDataV1, deviceId: string): VaultData {
+  if (data.schema === 2) {
+    return { ...EMPTY, ...data, sync: { ...data.sync, peers: data.sync?.peers ?? {} } }
+  }
+  return {
+    schema: 2,
+    records: recordsFromServers(data.servers ?? [], deviceId),
+    secrets: secretsFromServers(data.servers ?? []),
+    sync: { peers: {} },
+  }
+}
 
 let rootKey: Buffer | null = null
 let identity: DeviceIdentity | null = null
@@ -132,7 +173,8 @@ function decryptVaultFile(): VaultData | null {
   if (!fs.existsSync(file)) return null
   const key = deriveKey(loadRootKey(), VAULT_KEY_INFO)
   const { plaintext } = open(key, fs.readFileSync(file))
-  return JSON.parse(plaintext.toString('utf8')) as VaultData
+  const parsed = JSON.parse(plaintext.toString('utf8')) as VaultData | VaultDataV1
+  return upgrade(parsed, getIdentity().deviceId)
 }
 
 /** Never throws: an unreadable vault must not stop the app from starting. */
@@ -202,12 +244,12 @@ function migrateLegacyStore(): VaultData {
   if (!fs.existsSync(legacy.path)) return EMPTY
 
   const servers = legacy.get('servers') ?? []
-  const data: VaultData = { schema: 1, servers }
+  const data = upgrade({ schema: 1, servers }, getIdentity().deviceId)
 
   try {
     setVault(data)
     const verify = decryptVaultFile()
-    if (!verify || verify.servers.length !== servers.length) {
+    if (!verify || Object.keys(verify.records).length !== servers.length) {
       throw new Error('vault read-back does not match the migrated data')
     }
     fs.unlinkSync(legacy.path)
@@ -237,7 +279,7 @@ export function adoptRootKey(base64Key: string): { servers: number; replacedKey:
 
   const current = loadRootKey()
   if (current.equals(incoming)) {
-    return { servers: getVault().servers.length, replacedKey: false }
+    return { servers: Object.keys(getVault().records).length, replacedKey: false }
   }
 
   // Read while the old key still applies; an unreadable vault must not block
@@ -257,7 +299,23 @@ export function adoptRootKey(base64Key: string): { servers: number; replacedKey:
   rootKey = incoming
 
   setVault(existing) // re-seal under the adopted key
-  return { servers: existing.servers.length, replacedKey: true }
+  return { servers: Object.keys(existing.records).length, replacedKey: true }
+}
+
+// --- Sync state (phase 3) ---
+
+/** Key for the files exchanged with other devices — a different purpose than the local vault. */
+export function syncKey(): Buffer {
+  return deriveKey(loadRootKey(), 'sync-file')
+}
+
+export function getSyncState(): SyncState {
+  return getVault().sync
+}
+
+export function updateSyncState(patch: Partial<SyncState>): void {
+  const vault = getVault()
+  setVault({ ...vault, sync: { ...vault.sync, ...patch } })
 }
 
 /** Opens the vault early so failures surface at startup, not on first save. */

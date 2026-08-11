@@ -1,15 +1,66 @@
 import { useState, useEffect } from 'react'
-import { DeviceInfo } from '../../shared/types'
+import { DeviceInfo, ServerConfig, SyncStatus } from '../../shared/types'
 
 interface Props {
+  servers: ServerConfig[]
   onClose: () => void
   onServersChanged: () => void
 }
 
 type Status = { kind: 'ok' | 'error'; text: string } | null
 
-export default function SyncSettings({ onClose, onServersChanged }: Props) {
+const DEFAULT_REMOTE_PATH = '~/.ownssh-sync'
+
+function formatWhen(ts?: number): string {
+  if (!ts) return 'never'
+  const seconds = Math.round((Date.now() - ts) / 1000)
+  if (seconds < 60) return 'just now'
+  if (seconds < 3600) return `${Math.round(seconds / 60)} min ago`
+  return new Date(ts).toLocaleString()
+}
+
+export default function SyncSettings({ servers, onClose, onServersChanged }: Props) {
   const [device, setDevice] = useState<DeviceInfo | null>(null)
+  const [sync, setSync] = useState<SyncStatus | null>(null)
+  const [targetId, setTargetId] = useState('')
+  const [remotePath, setRemotePath] = useState(DEFAULT_REMOTE_PATH)
+  const [syncing, setSyncing] = useState(false)
+
+  const refreshSync = () => window.api.syncState().then(state => {
+    setSync(state)
+    setTargetId(state.target?.serverId ?? '')
+    setRemotePath(state.target?.remotePath ?? DEFAULT_REMOTE_PATH)
+  })
+
+  useEffect(() => { refreshSync() }, [])
+
+  const saveTarget = async (serverId: string, path: string) => {
+    setTargetId(serverId)
+    setRemotePath(path)
+    await window.api.syncSetTarget(serverId || null, path.trim() || DEFAULT_REMOTE_PATH)
+    refreshSync()
+  }
+
+  const runSync = async () => {
+    setSyncing(true)
+    setStatus(null)
+    try {
+      const result = await window.api.syncRun()
+      const bits = [
+        `${result.servers} server${result.servers !== 1 ? 's' : ''} in the shared list`,
+        result.pulled > 0 ? `${result.pulled} updated here` : 'nothing new here',
+        `${result.peers} other device${result.peers !== 1 ? 's' : ''} read`,
+      ]
+      if (result.rejected.length > 0) bits.push(`rejected: ${result.rejected.join('; ')}`)
+      setStatus({ kind: result.rejected.length > 0 ? 'error' : 'ok', text: bits.join(' · ') })
+      onServersChanged()
+    } catch (e: unknown) {
+      setStatus({ kind: 'error', text: e instanceof Error ? e.message : String(e) })
+    } finally {
+      setSyncing(false)
+      refreshSync()
+    }
+  }
   const [code, setCode] = useState('')
   const [copied, setCopied] = useState(false)
   const [input, setInput] = useState('')
@@ -64,6 +115,52 @@ export default function SyncSettings({ onClose, onServersChanged }: Props) {
             {device ? `${device.name} · ${device.deviceId.slice(0, 8)}… · ${device.seq} vault write${device.seq !== 1 ? 's' : ''}` : '…'}
           </div>
         </div>
+
+        <div style={{ borderTop: '1px solid var(--border)', margin: '16px 0' }} />
+
+        {/* Where the encrypted files live */}
+        <div className="form-group">
+          <label>Exchange files through</label>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <select
+              value={targetId}
+              onChange={e => saveTarget(e.target.value, remotePath)}
+              style={{ flex: '0 0 45%' }}
+            >
+              <option value="">— off —</option>
+              {servers.map(s => (
+                <option key={s.id} value={s.id}>{s.name} ({s.username}@{s.host})</option>
+              ))}
+            </select>
+            <input
+              value={remotePath}
+              onChange={e => setRemotePath(e.target.value)}
+              onBlur={() => targetId && saveTarget(targetId, remotePath)}
+              placeholder={DEFAULT_REMOTE_PATH}
+              style={{ flex: 1, fontFamily: 'var(--font-mono)', fontSize: 12 }}
+            />
+          </div>
+          <div style={{ fontSize: 11.5, color: 'var(--text-dim)', marginTop: 6, lineHeight: 1.5 }}>
+            One small encrypted file per device lands in that directory. The host stores ciphertext
+            it cannot read — but the credentials for this server itself have to be typed on every
+            device, since they are needed before syncing can start.
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <button className="btn btn-primary" onClick={runSync} disabled={!targetId || syncing}>
+            {syncing ? 'Syncing…' : 'Sync now'}
+          </button>
+          <span style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>
+            {sync?.target
+              ? `last sync ${formatWhen(sync.lastSyncAt)} · ${sync.deviceCount} device${sync.deviceCount !== 1 ? 's' : ''}`
+              : 'off — pick a server above'}
+          </span>
+        </div>
+
+        {sync?.lastError && (
+          <div style={{ fontSize: 11.5, color: 'var(--red)', marginTop: 8 }}>{sync.lastError}</div>
+        )}
 
         <div style={{ borderTop: '1px solid var(--border)', margin: '16px 0' }} />
 
@@ -150,11 +247,6 @@ export default function SyncSettings({ onClose, onServersChanged }: Props) {
             {status.text}
           </div>
         )}
-
-        <div style={{ fontSize: 11.5, color: 'var(--text-dim)', marginTop: 14, lineHeight: 1.5 }}>
-          Sharing the key is step one: both devices can then read the same encrypted data. Actually
-          exchanging server lists comes with the sync engine.
-        </div>
 
         <div className="form-actions">
           <button className="btn" onClick={onClose}>Close</button>

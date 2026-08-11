@@ -17,6 +17,11 @@ export default function App() {
     window.api.listServers().then(setServers)
   }, [])
 
+  // Main tells us when a sync changed the list underneath the UI
+  useEffect(() => window.api.onServersChanged(() => {
+    window.api.listServers().then(setServers)
+  }), [])
+
   // Host key decisions arrive from main and block their connection until answered.
   useEffect(() => window.api.onHostKeyPrompt(request => {
     setHostKeyRequests(prev =>

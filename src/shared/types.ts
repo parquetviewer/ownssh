@@ -62,6 +62,24 @@ export interface DeviceInfo {
   seq: number
 }
 
+export interface SyncStatus {
+  target?: { serverId: string; remotePath: string }
+  peers: Record<string, { lastSeq: number; lastWrittenAt: number }>
+  lastSyncAt?: number
+  lastError?: string
+  /** Peers plus this device. */
+  deviceCount: number
+}
+
+export interface SyncResult {
+  /** Records that changed on this device as a result of the merge. */
+  pulled: number
+  pushed: boolean
+  peers: number
+  rejected: string[]
+  servers: number
+}
+
 export interface KnownHostEntry {
   id: string
   fingerprint: string
