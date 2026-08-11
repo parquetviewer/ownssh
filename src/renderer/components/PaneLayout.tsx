@@ -101,6 +101,17 @@ function LeafView({ node, servers, activePaneId, onSetActivePane, onSplitPane, o
   const [dragHighlight, setDragHighlight] = React.useState(false)
   const surfaceHostRef = React.useRef<HTMLDivElement>(null)
 
+  // Tab content is rendered through a portal, so its React events bubble to App
+  // instead of this pane — clicking a terminal has to activate the pane through
+  // a native DOM listener.
+  React.useEffect(() => {
+    const host = surfaceHostRef.current
+    if (!host) return
+    const activate = () => onSetActivePane(node.id)
+    host.addEventListener('mousedown', activate, true)
+    return () => host.removeEventListener('mousedown', activate, true)
+  }, [node.id, onSetActivePane])
+
   // Adopt the surfaces of this pane's tabs and show the active one. Runs on
   // every render: the pane can be remounted by a tree reshape, and then the
   // surfaces have to be moved into the new host.

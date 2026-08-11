@@ -588,6 +588,13 @@ input:focus, select:focus {
   transition: background 0.1s;
 }
 .ctx-item:hover { background: var(--surface); }
+.ctx-hint {
+  margin-left: auto;
+  padding-left: 18px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-dim);
+}
 .ctx-item.danger { color: var(--red); }
 .ctx-item.danger:hover { background: rgba(247, 118, 142, 0.12); }
 

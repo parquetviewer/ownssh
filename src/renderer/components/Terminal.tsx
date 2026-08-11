@@ -89,6 +89,13 @@ export default function Terminal({ server, sessionId }: Props) {
 
     // Intercept clipboard shortcuts before xterm processes them
     term.attachCustomKeyEventHandler(ev => {
+      // App shortcut (open the companion view) — handled in App.tsx on window,
+      // here it only has to be kept away from the shell, which would otherwise
+      // receive it as a plain Ctrl+E.
+      const appModifier = window.api.platform === 'darwin' ? ev.metaKey : ev.ctrlKey
+      if (ev.type === 'keydown' && appModifier && ev.shiftKey && ev.code === 'KeyE') {
+        return false
+      }
       // Ctrl+Shift+C — copy selection
       if (ev.type === 'keydown' && ev.ctrlKey && ev.shiftKey && ev.code === 'KeyC') {
         const sel = term.getSelection()

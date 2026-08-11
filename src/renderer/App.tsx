@@ -42,7 +42,7 @@ export default function App() {
   const {
     root, activePaneId, setActivePaneId,
     splitPane, splitAndOpenTab, closePane, setRatio,
-    openTab, closeTab, setActiveTab, moveTab,
+    openTab, closeTab, setActiveTab, moveTab, getLeaf,
   } = usePaneStore()
 
   // Tab content lives here, outside the pane tree, so that splitting, closing a
@@ -57,6 +57,25 @@ export default function App() {
     }
     knownTabIds.current = ids
   }, [openTabs])
+
+  // Ctrl/Cmd+Shift+E — open the companion view of the active tab to the right.
+  // Terminal.tsx swallows the same combo so the shell never receives Ctrl+E.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const modifier = window.api.platform === 'darwin' ? e.metaKey : e.ctrlKey
+      if (!modifier || !e.shiftKey || e.code !== 'KeyE') return
+
+      const leaf = getLeaf(activePaneId)
+      const tab = leaf?.tabs.find(t => t.id === leaf.activeTabId)
+      const server = tab && servers.find(s => s.id === tab.serverId)
+      if (!tab || !server) return
+
+      e.preventDefault()
+      splitAndOpenTab(activePaneId, 'h', server, tab.type === 'terminal' ? 'sftp' : 'terminal')
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [activePaneId, servers, getLeaf, splitAndOpenTab])
 
   const handleOpenTab = useCallback((server: ServerConfig, type: TabType) => {
     openTab(activePaneId, server, type)

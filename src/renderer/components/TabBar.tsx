@@ -116,6 +116,7 @@ function CompanionItems({ companion, onOpen }: {
       <CtxItem
         icon={<SplitHIcon />}
         label={`Open ${label} → split right`}
+        hint={window.api.platform === 'darwin' ? '⌘⇧E' : 'Ctrl+Shift+E'}
         onClick={() => onOpen('h')}
       />
       <CtxItem
@@ -128,8 +129,8 @@ function CompanionItems({ companion, onOpen }: {
   )
 }
 
-function CtxItem({ icon, label, onClick, danger }: {
-  icon: React.ReactNode; label: string; onClick: () => void; danger?: boolean
+function CtxItem({ icon, label, onClick, danger, hint }: {
+  icon: React.ReactNode; label: string; onClick: () => void; danger?: boolean; hint?: string
 }) {
   return (
     <button className={`ctx-item${danger ? ' danger' : ''}`} onClick={onClick}>
@@ -140,6 +141,7 @@ function CtxItem({ icon, label, onClick, danger }: {
         {icon}
       </span>
       {label}
+      {hint && <span className="ctx-hint">{hint}</span>}
     </button>
   )
 }
