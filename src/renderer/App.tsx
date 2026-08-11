@@ -29,6 +29,10 @@ export default function App() {
     setHostKeyRequests(prev => prev.filter(r => r.promptId !== promptId))
   }, [])
 
+  const reloadServers = useCallback(() => {
+    window.api.listServers().then(setServers)
+  }, [])
+
   const saveServer = async (server: ServerConfig) => {
     await window.api.saveServer(server)
     setServers(await window.api.listServers())
@@ -110,6 +114,7 @@ export default function App() {
         onOpenTab={handleOpenTab}
         onSaveServer={saveServer}
         onDeleteServer={removeServer}
+        onReloadServers={reloadServers}
       />
 
       <div className="main-content">

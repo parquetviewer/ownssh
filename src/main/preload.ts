@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import { ServerConfig, SftpEntry, SshConnectResult, HostKeyRequest, KnownHostEntry, TerminalSize } from '../shared/types'
+import { ServerConfig, SftpEntry, SshConnectResult, HostKeyRequest, KnownHostEntry, TerminalSize, DeviceInfo } from '../shared/types'
 
 /**
  * Subscribes to a main→renderer channel and returns an unsubscribe function.
@@ -34,6 +34,12 @@ contextBridge.exposeInMainWorld('api', {
     subscribe<[string, string]>('ssh:data', cb),
   onSshClose: (cb: (sessionId: string) => void) =>
     subscribe<[string]>('ssh:close', cb),
+
+  // Device pairing
+  syncDevice: (): Promise<DeviceInfo> => ipcRenderer.invoke('sync:device'),
+  syncPairingCode: (): Promise<string> => ipcRenderer.invoke('sync:pairingCode'),
+  syncAdopt: (code: string): Promise<{ servers: number; replacedKey: boolean }> =>
+    ipcRenderer.invoke('sync:adopt', code),
 
   // Host keys
   onHostKeyPrompt: (cb: (request: HostKeyRequest) => void) =>

@@ -2,6 +2,7 @@ import { useState, useMemo } from 'react'
 import { ServerConfig } from '../../shared/types'
 import { TabType } from '../store/usePaneStore'
 import ServerForm from './ServerForm'
+import SyncSettings from './SyncSettings'
 
 interface Props {
   servers: ServerConfig[]
@@ -9,6 +10,8 @@ interface Props {
   onOpenTab: (server: ServerConfig, type: TabType) => void
   onSaveServer: (s: ServerConfig) => void
   onDeleteServer: (id: string) => void
+  /** Re-reads the list after the vault changed underneath us (key adoption). */
+  onReloadServers: () => void
 }
 
 function smartFilter(servers: ServerConfig[], query: string): ServerConfig[] {
@@ -41,8 +44,9 @@ function smartFilter(servers: ServerConfig[], query: string): ServerConfig[] {
   )
 }
 
-export default function Sidebar({ servers, activeServerId, onOpenTab, onSaveServer, onDeleteServer }: Props) {
+export default function Sidebar({ servers, activeServerId, onOpenTab, onSaveServer, onDeleteServer, onReloadServers }: Props) {
   const [formOpen, setFormOpen] = useState(false)
+  const [syncOpen, setSyncOpen] = useState(false)
   const [editServer, setEditServer] = useState<ServerConfig | null>(null)
   const [contextMenu, setContextMenu] = useState<{ server: ServerConfig; x: number; y: number } | null>(null)
   const [search, setSearch] = useState('')
@@ -67,11 +71,19 @@ export default function Sidebar({ servers, activeServerId, onOpenTab, onSaveServ
           <div className="app-mark">❯</div>
           <h1>OwnSSH</h1>
         </div>
-        <button className="btn-icon" title="Add server" onClick={() => setFormOpen(true)}>
-          <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
-            <path d="M7 1v12M1 7h12" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/>
-          </svg>
-        </button>
+        <div style={{ display: 'flex', gap: 2 }}>
+          <button className="btn-icon" title="Sync between devices" onClick={() => setSyncOpen(true)}>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+              <path d="M2.5 8a5.5 5.5 0 0 1 9.2-4.1M13.5 8a5.5 5.5 0 0 1-9.2 4.1" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"/>
+              <path d="M11.5 1.4v2.6H8.9M4.5 14.6V12h2.6" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"/>
+            </svg>
+          </button>
+          <button className="btn-icon" title="Add server" onClick={() => setFormOpen(true)}>
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+              <path d="M7 1v12M1 7h12" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/>
+            </svg>
+          </button>
+        </div>
       </div>
 
       {/* Search box */}
@@ -180,6 +192,10 @@ export default function Sidebar({ servers, activeServerId, onOpenTab, onSaveServ
           onSave={s => { onSaveServer(s); setFormOpen(false); setEditServer(null) }}
           onClose={() => { setFormOpen(false); setEditServer(null) }}
         />
+      )}
+
+      {syncOpen && (
+        <SyncSettings onClose={() => setSyncOpen(false)} onServersChanged={onReloadServers} />
       )}
     </aside>
   )

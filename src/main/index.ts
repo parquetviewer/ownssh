@@ -4,7 +4,8 @@ import fs from 'fs'
 import { SFTPWrapper } from 'ssh2'
 import { ServerConfig, TerminalSize } from '../shared/types'
 import { getServers, saveServer, deleteServer } from './store'
-import { initVault } from './vault'
+import { initVault, getIdentity, exportRootKey, adoptRootKey } from './vault'
+import { encodePairing, decodePairing } from './pairing'
 import {
   connectSSH, connectSSHWithPassword, disconnectSSH, disconnectAllSessions, forgetSession, writeSSH, resizeSSH,
   sftpList, sftpStat, sftpDownload, sftpUpload, sftpMkdir, sftpDelete, sftpRename,
@@ -106,6 +107,16 @@ ipcMain.on('ssh:input', (_e, sessionId: string, data: string) => writeSSH(sessio
 ipcMain.on('ssh:resize', (_e, sessionId: string, cols: number, rows: number) =>
   resizeSSH(sessionId, cols, rows)
 )
+
+// --- IPC: Device pairing ---
+ipcMain.handle('sync:device', () => getIdentity())
+ipcMain.handle('sync:pairingCode', () => encodePairing({
+  v: 1,
+  srk: exportRootKey(),
+  deviceName: getIdentity().name,
+  createdAt: Date.now(),
+}))
+ipcMain.handle('sync:adopt', (_e, code: string) => adoptRootKey(decodePairing(code).srk))
 
 // --- IPC: Host keys ---
 ipcMain.handle('ssh:hostKeyResponse', (_e, promptId: string, trust: boolean) =>

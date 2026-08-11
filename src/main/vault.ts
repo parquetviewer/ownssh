@@ -39,6 +39,8 @@ const EMPTY: VaultData = { schema: 1, servers: [] }
 let rootKey: Buffer | null = null
 let identity: DeviceIdentity | null = null
 let cache: VaultData | null = null
+/** Set when a file on disk could not be decrypted; it is kept, never overwritten. */
+let unreadableVault = false
 
 function userFile(name: string): string {
   return path.join(app.getPath('userData'), name)
@@ -48,6 +50,17 @@ function writeFileAtomic(file: string, data: Buffer | string): void {
   const tmp = file + '.tmp'
   fs.writeFileSync(tmp, data)
   fs.renameSync(tmp, file)
+}
+
+/** Moves a file we cannot read aside instead of destroying it. */
+function setAside(file: string, reason: string): void {
+  const kept = `${file}.unreadable-${Date.now()}`
+  try {
+    fs.renameSync(file, kept)
+    console.error(`[vault] ${reason} — kept as ${path.basename(kept)}`)
+  } catch (err) {
+    console.error(`[vault] ${reason}, and it could not be set aside`, err)
+  }
 }
 
 // --- Root key ---
@@ -63,15 +76,25 @@ function loadRootKey(): Buffer {
   }
 
   if (fs.existsSync(file)) {
-    const key = Buffer.from(safeStorage.decryptString(fs.readFileSync(file)), 'base64')
-    if (key.length !== 32) throw new Error('Stored root key is malformed')
-    rootKey = key
-  } else {
-    const key = generateRootKey()
-    writeFileAtomic(file, safeStorage.encryptString(key.toString('base64')))
-    rootKey = key
+    try {
+      const key = Buffer.from(safeStorage.decryptString(fs.readFileSync(file)), 'base64')
+      if (key.length !== 32) throw new Error('stored root key is malformed')
+      rootKey = key
+      return rootKey
+    } catch (err) {
+      // The OS could not give the key back — an unclean first shutdown can lose
+      // the os_crypt key, and a restored profile can carry another user's blob.
+      // Start over rather than leaving the app unusable: the vault is preserved
+      // untouched, and the user can re-pair from the other device.
+      console.error('[vault] root key could not be decrypted', err)
+      setAside(file, 'root key is undecryptable')
+      unreadableVault = true
+    }
   }
 
+  const key = generateRootKey()
+  writeFileAtomic(file, safeStorage.encryptString(key.toString('base64')))
+  rootKey = key
   return rootKey
 }
 
@@ -112,22 +135,40 @@ function decryptVaultFile(): VaultData | null {
   return JSON.parse(plaintext.toString('utf8')) as VaultData
 }
 
+/** Never throws: an unreadable vault must not stop the app from starting. */
+function tryDecryptVaultFile(): VaultData | null {
+  try {
+    return decryptVaultFile()
+  } catch (err) {
+    console.error('[vault] vault file could not be decrypted', err)
+    unreadableVault = true
+    return null
+  }
+}
+
 export function getVault(): VaultData {
   if (cache) return cache
 
-  const onDisk = decryptVaultFile()
+  const onDisk = tryDecryptVaultFile()
   if (onDisk) {
     cache = onDisk
     return cache
   }
 
-  cache = migrateLegacyStore()
+  cache = unreadableVault ? EMPTY : migrateLegacyStore()
   return cache
 }
 
 export function setVault(data: VaultData): void {
   const id = getIdentity()
   const next = { ...id, seq: id.seq + 1 }
+
+  // Do not overwrite ciphertext we failed to open — the key may come back
+  if (unreadableVault) {
+    const file = userFile(VAULT_FILE)
+    if (fs.existsSync(file)) setAside(file, 'vault was not readable')
+    unreadableVault = false
+  }
 
   const key = deriveKey(loadRootKey(), VAULT_KEY_INFO)
   const container = seal(key, Buffer.from(JSON.stringify(data), 'utf8'), {
@@ -177,6 +218,46 @@ function migrateLegacyStore(): VaultData {
   }
 
   return data
+}
+
+// --- Pairing (phase 2) ---
+
+export function exportRootKey(): string {
+  return loadRootKey().toString('base64')
+}
+
+/**
+ * Takes over the root key of another device. The local vault is decrypted with
+ * the old key first and written back under the new one — otherwise everything
+ * already stored on this device would become unreadable.
+ */
+export function adoptRootKey(base64Key: string): { servers: number; replacedKey: boolean } {
+  const incoming = Buffer.from(base64Key, 'base64')
+  if (incoming.length !== 32) throw new Error('Root key must be 32 bytes')
+
+  const current = loadRootKey()
+  if (current.equals(incoming)) {
+    return { servers: getVault().servers.length, replacedKey: false }
+  }
+
+  // Read while the old key still applies; an unreadable vault must not block
+  // adoption — recovering by re-pairing is exactly what this path is for
+  let existing: VaultData
+  try {
+    existing = getVault()
+  } catch (err) {
+    console.error('[vault] existing data unreadable, adopting into an empty vault', err)
+    existing = EMPTY
+  }
+
+  if (!safeStorage.isEncryptionAvailable()) {
+    throw new Error('OS-backed encryption is unavailable, refusing to store the key unprotected')
+  }
+  writeFileAtomic(userFile(ROOT_KEY_FILE), safeStorage.encryptString(incoming.toString('base64')))
+  rootKey = incoming
+
+  setVault(existing) // re-seal under the adopted key
+  return { servers: existing.servers.length, replacedKey: true }
 }
 
 /** Opens the vault early so failures surface at startup, not on first save. */

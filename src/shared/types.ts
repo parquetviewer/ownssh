@@ -54,6 +54,14 @@ export interface HostKeyRequest {
   knownFingerprint?: string
 }
 
+export interface DeviceInfo {
+  deviceId: string
+  name: string
+  createdAt: number
+  /** Vault writes made by this device — monotonic. */
+  seq: number
+}
+
 export interface KnownHostEntry {
   id: string
   fingerprint: string

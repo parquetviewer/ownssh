@@ -47,14 +47,15 @@ src/
     ssh-manager.ts       # shell-сессии терминалов + SFTP-операции поверх пула
     file-watcher.ts      # «открыть удалённый файл → следить → залить обратно»
     vault-crypto.ts      # формат шифрованного контейнера (чистый node, без electron)
-    vault.ts             # корневой ключ, идентичность устройства, миграция
+    vault.ts             # корневой ключ, идентичность устройства, миграция, приём чужого ключа
+    pairing.ts           # формат кода сопряжения (чистый node)
     store.ts             # CRUD серверов поверх vault
     preload.ts           # contextBridge → window.api (единственный мост)
   renderer/              # React, без доступа к Node
     App.tsx              # список серверов + usePaneStore + очередь host key промптов
     store/usePaneStore.ts  # дерево панелей и вкладок (обычный хук, не библиотека)
     tab-surfaces.ts      # постоянные DOM-контейнеры вкладок, переживающие перестройку дерева
-    components/          # PaneLayout, TabBar, Terminal, SftpView, Sidebar, ServerForm, HostKeyPrompt
+    components/          # PaneLayout, TabBar, Terminal, SftpView, Sidebar, ServerForm, HostKeyPrompt, SyncSettings
     styles.css           # CSS-переменные + классы .app/.sidebar/.sftp-*/.modal
     global.d.ts          # тип window.api (дублирует preload.ts вручную)
     vite-env.d.ts        # типы vite + File.path (Electron-only, исчезнет в Electron 32+)
@@ -80,6 +81,8 @@ scripts/
 
 **Хранилище.** Всё секретное лежит в `vault.bin` (userData): AES-256-GCM, ключ — HKDF-подключ от корневого ключа, который сгенерирован один раз и завёрнут через `safeStorage` (DPAPI на Windows, Keychain на macOS). Рядом `root-key.bin` (завёрнутый корневой ключ) и `device.json` (id устройства, имя, счётчик записей `seq` — понадобится для защиты от отката при синхронизации). Заголовок контейнера читается без ключа (`readMeta`) и при этом привязан к шифротексту через AAD. Старый `config.json` от electron-store мигрируется при первом запуске и удаляется **только** после успешного чтения vault обратно с диска.
 
+Корневой ключ переносится на второе устройство строкой `ownssh-pair-v1:…` (шестерёнка в сайдбаре → Sync). Приём чужого ключа перешифровывает локальные данные под него, а не стирает их. Ничто нечитаемое не затирается: если `root-key.bin` или `vault.bin` не открылись, они переименовываются в `*.unreadable-<ts>`, приложение стартует с пустым списком и лечится повторным приёмом ключа с другого устройства.
+
 **Горячие клавиши.** `Ctrl+Shift+E` (на macOS `Cmd+Shift+E`) открывает парную вкладку того же сервера в сплите справа: из SSH — SFTP, из SFTP — терминал. Обработчик висит на `window` в `App.tsx` и работает по активной панели; `Terminal.tsx` дополнительно возвращает `false` из `attachCustomKeyEventHandler`, иначе shell получил бы это как обычный `Ctrl+E`. Пространство `Ctrl+Shift+*` выбрано потому, что терминал не может выразить его отдельно от `Ctrl+*` — перехват ничего не отнимает у shell.
 
 **Содержимое вкладок не живёт в дереве панелей.** Сплит, закрытие панели или перенос вкладки меняют форму дерева, лист превращается в сплит — и React размонтирует всё поддерево вместе с терминалом, обрывая SSH-сессию. Поэтому `App` рендерит `Terminal`/`SftpView` через `createPortal` в постоянные контейнеры из `tab-surfaces.ts` (ключ — id вкладки), а `LeafView` только «усыновляет» нужные контейнеры в свой хост и переключает им `display`. `PaneLayout` сам по себе никакого содержимого вкладок не рендерит. Следствие, о которое легко споткнуться: React-события из портала всплывают в `App`, а не в панель, поэтому активация панели по клику внутри терминала сделана нативным слушателем на хосте.
@@ -95,6 +98,9 @@ scripts/
 | `ssh:disconnect` | invoke | закрыть сессию |
 | `ssh:input` / `ssh:resize` | send | ввод и размер терминала |
 | `ssh:data` / `ssh:close` | main→renderer | вывод сессии, закрытие |
+| `sync:device` | invoke | идентичность этого устройства (`DeviceInfo`) |
+| `sync:pairingCode` | invoke | одноразовая строка с корневым ключом для второго устройства |
+| `sync:adopt` | invoke | принять ключ из строки: локальные данные перешифровываются под него |
 | `ssh:hostKeyPrompt` | main→renderer | запрос решения по host key (`HostKeyRequest`) |
 | `ssh:hostKeyResponse` | invoke | ответ пользователя (promptId, trust) |
 | `ssh:knownHosts` / `ssh:forgetHost` | invoke | просмотр и удаление доверенных ключей (UI пока нет) |
