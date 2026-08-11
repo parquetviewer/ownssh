@@ -13,6 +13,9 @@ function subscribe<A extends unknown[]>(channel: string, cb: (...args: A) => voi
 }
 
 contextBridge.exposeInMainWorld('api', {
+  // Host platform — the renderer adapts the window chrome to it (see styles.css)
+  platform: process.platform,
+
   // Servers
   listServers: (): Promise<ServerConfig[]> => ipcRenderer.invoke('servers:list'),
   saveServer: (s: ServerConfig): Promise<void> => ipcRenderer.invoke('servers:save', s),

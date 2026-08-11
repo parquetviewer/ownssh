@@ -6,6 +6,8 @@ import { ServerConfig, SftpEntry, SshConnectResult, HostKeyRequest, KnownHostEnt
 declare global {
   interface Window {
     api: {
+      platform: string
+
       listServers(): Promise<ServerConfig[]>
       saveServer(s: ServerConfig): Promise<void>
       deleteServer(id: string): Promise<void>

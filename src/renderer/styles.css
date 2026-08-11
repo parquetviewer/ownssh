@@ -108,6 +108,21 @@ input:focus, select:focus {
   overflow: hidden;
 }
 
+/* macOS window chrome.
+   titleBarStyle: 'hiddenInset' removes the title bar, so the window has nothing
+   to grab: parts of the chrome become drag regions and every control inside
+   them has to opt out. The header also leaves room for the traffic lights,
+   which sit over the top-left corner of the page. */
+[data-platform="darwin"] .sidebar-header {
+  padding-top: 34px;
+  -webkit-app-region: drag;
+}
+[data-platform="darwin"] .sidebar-header button { -webkit-app-region: no-drag; }
+[data-platform="darwin"] .tab-bar { -webkit-app-region: drag; }
+[data-platform="darwin"] .tab,
+[data-platform="darwin"] .tab-close,
+[data-platform="darwin"] .pane-btn { -webkit-app-region: no-drag; }
+
 /* Sidebar */
 .sidebar {
   width: 232px;
