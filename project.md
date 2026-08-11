@@ -57,6 +57,11 @@ src/
     global.d.ts          # тип window.api (дублирует preload.ts вручную)
     vite-env.d.ts        # типы vite + File.path (Electron-only, исчезнет в Electron 32+)
   shared/types.ts        # ServerConfig, SftpEntry, SshConnectResult, HostKeyRequest, KnownHostEntry
+assets/
+  icon.png               # 1024×1024, electron-builder сам делает из него .icns и .ico
+  file-icon.png          # иконка перетаскивания файла в ОС
+scripts/
+  make-app-icon.js       # перерисовывает assets/icon.png (node scripts/make-app-icon.js)
 ```
 
 Точка входа приложения — `dist/main/main/index.js` (двойной `main/` из-за `rootDir: src`).
@@ -89,7 +94,7 @@ src/
 | `ssh:hostKeyPrompt` | main→renderer | запрос решения по host key (`HostKeyRequest`) |
 | `ssh:hostKeyResponse` | invoke | ответ пользователя (promptId, trust) |
 | `ssh:knownHosts` / `ssh:forgetHost` | invoke | просмотр и удаление доверенных ключей (UI пока нет) |
-| `sftp:homeDir/stat/list/download/upload/mkdir/delete/rename` | invoke | операции через пул |
+| `sftp:homeDir/stat/list/download/upload/mkdir/delete/rename` | invoke | операции через пул; `delete` рекурсивный (каталог удаляется со всем содержимым, симлинки через `lstat` не разыменовываются) |
 | `sftp:startDrag` | invoke | скачать во временную папку и отдать в ОС (иконка `assets/file-icon.png`) |
 | `sftp:uploadWithProgress` | invoke | файл или папка рекурсивно, прогресс через `sftp:uploadProgress` |
 | `file:open` / `:uploadAtomic` / `:stopWatch` | invoke | открыть удалённый файл локально, залить обратно, снять слежку |

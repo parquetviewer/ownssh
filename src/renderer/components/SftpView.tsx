@@ -58,6 +58,9 @@ export default function SftpView({ server }: Props) {
   const [uploads, setUploads] = useState<UploadItem[]>([])
   const [bulkConflict, setBulkConflict] = useState<BulkConflictPrompt | null>(null)
   const [listCtxMenu, setListCtxMenu] = useState<{ x: number; y: number } | null>(null)
+  const [entryCtxMenu, setEntryCtxMenu] = useState<{ x: number; y: number; filename: string } | null>(null)
+  const [pendingDelete, setPendingDelete] = useState<string[] | null>(null)
+  const [deleting, setDeleting] = useState(false)
   const [sort, setSort] = useState<SortState>({ column: 'name', dir: 'asc' })
 
   // Track current path in a ref so async callbacks see latest value without re-creating
@@ -153,13 +156,32 @@ export default function SftpView({ server }: Props) {
     refreshIfStillHere(snap)
   }
 
-  const handleDelete = async () => {
-    if (selected.size === 0 || !currentPath) return
-    if (!confirm(`Delete ${selected.size} item(s)?`)) return
+  /** Opens the confirmation for whatever is selected (or a single entry). */
+  const requestDelete = (names: string[]) => {
+    if (names.length > 0 && currentPath) setPendingDelete(names)
+  }
+
+  const performDelete = async () => {
+    const names = pendingDelete
+    setPendingDelete(null)
+    if (!names || !currentPath) return
+
     const snap = currentPath
-    for (const name of selected) {
-      await window.api.sftpDelete(server, `${snap === '/' ? '' : snap}/${name}`)
+    const base = snap === '/' ? '' : snap
+    setDeleting(true)
+    const failed: string[] = []
+
+    for (const name of names) {
+      try {
+        await window.api.sftpDelete(server, `${base}/${name}`)
+      } catch (e: unknown) {
+        failed.push(`${name}: ${e instanceof Error ? e.message : String(e)}`)
+      }
     }
+
+    setDeleting(false)
+    setSelected(new Set())
+    setError(failed.length > 0 ? `Could not delete — ${failed.join('; ')}` : '')
     refreshIfStillHere(snap)
   }
 
@@ -341,6 +363,51 @@ export default function SftpView({ server }: Props) {
     document.body
   ) : null
 
+  // Right-clicking an entry acts on the whole selection when the entry is part
+  // of it, and on that single entry otherwise — the usual file manager rule.
+  const entryMenuTargets = entryCtxMenu
+    ? (selected.has(entryCtxMenu.filename) ? Array.from(selected) : [entryCtxMenu.filename])
+    : []
+
+  const entryCtxMenuEl = entryCtxMenu ? createPortal(
+    <>
+      <div style={{ position: 'fixed', inset: 0, zIndex: 9998 }}
+        onClick={() => setEntryCtxMenu(null)}
+        onContextMenu={e => { e.preventDefault(); setEntryCtxMenu(null) }}
+      />
+      <div className="ctx-menu" style={{ position: 'fixed', left: entryCtxMenu.x, top: entryCtxMenu.y, zIndex: 9999, minWidth: 200 }}>
+        <button
+          className="ctx-item"
+          disabled={entryMenuTargets.length > 1}
+          onClick={() => {
+            setRenamingFile(entryCtxMenu.filename)
+            setRenameValue(entryCtxMenu.filename)
+            setEntryCtxMenu(null)
+          }}
+        >
+          <span style={{ width: 18, textAlign: 'center', flexShrink: 0, color: 'var(--text-dim)' }}>✎</span>
+          Rename
+        </button>
+        <button
+          className="ctx-item"
+          onClick={() => { if (currentPath) loadDir(currentPath); setEntryCtxMenu(null) }}
+        >
+          <span style={{ width: 18, textAlign: 'center', flexShrink: 0, color: 'var(--text-dim)' }}>↺</span>
+          Refresh folder
+        </button>
+        <div style={{ margin: '4px 8px', borderTop: '1px solid var(--border)' }} />
+        <button
+          className="ctx-item danger"
+          onClick={() => { const targets = entryMenuTargets; setEntryCtxMenu(null); requestDelete(targets) }}
+        >
+          <span style={{ width: 18, textAlign: 'center', flexShrink: 0 }}>✕</span>
+          {entryMenuTargets.length > 1 ? `Delete ${entryMenuTargets.length} items` : 'Delete'}
+        </button>
+      </div>
+    </>,
+    document.body
+  ) : null
+
   return (
     <div ref={dropRef} className="sftp-view" style={{ position: 'relative' }}
       onDragOver={handleDragOverPanel}
@@ -348,7 +415,7 @@ export default function SftpView({ server }: Props) {
       onDrop={handleDropPanel}
     >
       {/* Loading overlay */}
-      {loading && (
+      {(loading || deleting) && (
         <div style={{
           position: 'absolute', inset: 0, zIndex: 60,
           background: 'rgba(22,22,30,0.55)',
@@ -356,7 +423,7 @@ export default function SftpView({ server }: Props) {
           cursor: 'wait', backdropFilter: 'blur(1px)',
         }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--text-dim)', fontSize: 13 }}>
-            <Spinner /> Loading…
+            <Spinner /> {deleting ? 'Deleting…' : 'Loading…'}
           </div>
         </div>
       )}
@@ -420,7 +487,12 @@ export default function SftpView({ server }: Props) {
         <button className="btn" onClick={handleUpload}>↑ Upload</button>
         <button className="btn" onClick={handleDownload} disabled={!canDownload}>↓ Download</button>
         <button className="btn" onClick={() => setShowNewDir(v => !v)}>+ Folder</button>
-        <button className="btn btn-danger" onClick={handleDelete} disabled={selected.size === 0}>✕</button>
+        <button
+          className="btn btn-danger"
+          onClick={() => requestDelete(Array.from(selected))}
+          disabled={selected.size === 0}
+          title="Delete selected"
+        >✕</button>
       </div>
 
       {showNewDir && (
@@ -476,11 +548,11 @@ export default function SftpView({ server }: Props) {
             onContextMenu={e => {
               e.preventDefault()
               e.stopPropagation()
-              toggleSelect(entry.filename, e)
-              setRenamingFile(entry.filename)
-              setRenameValue(entry.filename)
+              // Keep a multi-selection intact, otherwise select what was clicked
+              if (!selected.has(entry.filename)) setSelected(new Set([entry.filename]))
+              setEntryCtxMenu({ x: e.clientX, y: e.clientY, filename: entry.filename })
             }}
-            title="Double-click to open/edit • Right-click to rename"
+            title="Double-click to open/edit • Right-click for actions"
           >
             <span className="sftp-entry-icon">{entry.isDirectory ? '📁' : getFileIcon(entry.filename)}</span>
             {renamingFile === entry.filename ? (
@@ -500,6 +572,61 @@ export default function SftpView({ server }: Props) {
       </div>
 
       {ctxMenuEl}
+      {entryCtxMenuEl}
+
+      {pendingDelete && (
+        <DeleteConfirmDialog
+          names={pendingDelete}
+          entries={entries}
+          onCancel={() => setPendingDelete(null)}
+          onConfirm={performDelete}
+        />
+      )}
+    </div>
+  )
+}
+
+// ---- Delete confirmation ----
+function DeleteConfirmDialog({ names, entries, onCancel, onConfirm }: {
+  names: string[]
+  entries: SftpEntry[]
+  onCancel: () => void
+  onConfirm: () => void
+}) {
+  const folders = names.filter(n => entries.find(e => e.filename === n)?.isDirectory).length
+  const files = names.length - folders
+  const parts = [
+    folders > 0 ? `${folders} folder${folders !== 1 ? 's' : ''}` : null,
+    files > 0 ? `${files} file${files !== 1 ? 's' : ''}` : null,
+  ].filter(Boolean).join(' and ')
+
+  return (
+    <div className="modal-overlay" style={{ position: 'absolute', zIndex: 120 }} onClick={e => e.target === e.currentTarget && onCancel()}>
+      <div className="modal" style={{ width: 400 }}>
+        <h2 style={{ color: 'var(--red)' }}>Delete {parts}?</h2>
+
+        <div style={{ background: 'var(--bg2)', border: '1px solid var(--border)', borderRadius: 'var(--r-md)', padding: '8px 10px', marginBottom: 14, maxHeight: 120, overflowY: 'auto', fontSize: 12 }}>
+          {names.slice(0, 6).map(name => (
+            <div key={name} style={{ padding: '2px 0', fontFamily: 'var(--font-mono)', fontSize: 11.5 }}>
+              {entries.find(e => e.filename === name)?.isDirectory ? '📁' : '📄'} {name}
+            </div>
+          ))}
+          {names.length > 6 && (
+            <div style={{ padding: '2px 0', color: 'var(--text-dim)' }}>…and {names.length - 6} more</div>
+          )}
+        </div>
+
+        <div style={{ fontSize: 12, color: 'var(--text-dim)', marginBottom: 4 }}>
+          {folders > 0
+            ? 'Folders are deleted with everything inside them. This cannot be undone.'
+            : 'This cannot be undone.'}
+        </div>
+
+        <div className="form-actions">
+          <button className="btn" autoFocus onClick={onCancel}>Cancel</button>
+          <button className="btn btn-danger" onClick={onConfirm}>Delete</button>
+        </div>
+      </div>
     </div>
   )
 }

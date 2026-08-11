@@ -595,6 +595,8 @@ input:focus, select:focus {
   font-size: 10.5px;
   color: var(--text-dim);
 }
+.ctx-item:disabled { opacity: 0.35; cursor: default; }
+.ctx-item:disabled:hover { background: transparent; }
 .ctx-item.danger { color: var(--red); }
 .ctx-item.danger:hover { background: rgba(247, 118, 142, 0.12); }
 

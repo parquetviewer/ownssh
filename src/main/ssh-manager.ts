@@ -1,6 +1,6 @@
 import { BrowserWindow } from 'electron'
 import { StringDecoder } from 'string_decoder'
-import { Client, ClientChannel } from 'ssh2'
+import { Client, ClientChannel, FileEntry, SFTPWrapper, Stats } from 'ssh2'
 import { ServerConfig, SftpEntry, SshConnectResult, TerminalSize } from '../shared/types'
 import { connect, isAuthError, isHostKeyError } from './ssh-config'
 import { withSftp } from './ssh-pool'
@@ -196,10 +196,35 @@ export function sftpMkdir(server: ServerConfig, remotePath: string): Promise<voi
   }))
 }
 
+/** Deletes a file, or a directory with everything inside it. */
 export function sftpDelete(server: ServerConfig, remotePath: string): Promise<void> {
-  return withSftp(server, sftp => new Promise<void>((resolve, reject) => {
-    sftp.unlink(remotePath, err => (err ? reject(err) : resolve()))
-  }))
+  return withSftp(server, sftp => removeEntry(sftp, remotePath))
+}
+
+async function removeEntry(sftp: SFTPWrapper, remotePath: string): Promise<void> {
+  // lstat, not stat: a symlink to a directory must be unlinked, not walked into
+  const stats = await new Promise<Stats>((resolve, reject) => {
+    sftp.lstat(remotePath, (err, s) => (err ? reject(err) : resolve(s)))
+  })
+
+  if (!stats.isDirectory()) {
+    return new Promise<void>((resolve, reject) => {
+      sftp.unlink(remotePath, err => (err ? reject(err) : resolve()))
+    })
+  }
+
+  const entries = await new Promise<FileEntry[]>((resolve, reject) => {
+    sftp.readdir(remotePath, (err, list) => (err ? reject(err) : resolve(list)))
+  })
+
+  const base = remotePath.endsWith('/') ? remotePath : remotePath + '/'
+  for (const entry of entries) {
+    await removeEntry(sftp, base + entry.filename)
+  }
+
+  return new Promise<void>((resolve, reject) => {
+    sftp.rmdir(remotePath, err => (err ? reject(err) : resolve()))
+  })
 }
 
 export function sftpRename(server: ServerConfig, oldPath: string, newPath: string): Promise<void> {
