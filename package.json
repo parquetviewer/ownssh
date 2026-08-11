@@ -21,7 +21,6 @@
     "productName": "OwnSSH",
     "asar": true,
     "npmRebuild": false,
-    "electronDist": "node_modules/electron/dist",
     "directories": {
       "output": "release"
     },
@@ -38,7 +37,12 @@
       "requestedExecutionLevel": "asInvoker"
     },
     "mac": {
-      "target": "dmg"
+      "target": [
+        { "target": "dmg", "arch": ["arm64"] },
+        { "target": "zip", "arch": ["arm64"] }
+      ],
+      "category": "public.app-category.developer-tools",
+      "identity": null
     }
   },
   "devDependencies": {
