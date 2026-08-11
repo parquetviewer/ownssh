@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "concurrently --kill-others --kill-others-on-fail \"npm run dev:renderer\" \"npm run dev:electron\"",
     "dev:renderer": "vite",
-    "dev:electron": "wait-on http://localhost:5173 && tsc -p tsconfig.main.json && cross-env NODE_ENV=development electron .",
+    "dev:electron": "tsc -p tsconfig.main.json && wait-on http://127.0.0.1:5173 && cross-env NODE_ENV=development electron .",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.main.json --noEmit",
     "build": "npm run typecheck && npm run build:renderer && npm run build:main",
     "build:renderer": "vite build",

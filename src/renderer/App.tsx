@@ -1,8 +1,12 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
+import { createPortal } from 'react-dom'
 import { ServerConfig, HostKeyRequest } from '../shared/types'
-import { usePaneStore, TabType } from './store/usePaneStore'
+import { usePaneStore, collectTabs, TabType } from './store/usePaneStore'
+import { getSurface, releaseSurface } from './tab-surfaces'
 import Sidebar from './components/Sidebar'
 import PaneLayout from './components/PaneLayout'
+import Terminal from './components/Terminal'
+import SftpView from './components/SftpView'
 import HostKeyPrompt from './components/HostKeyPrompt'
 
 export default function App() {
@@ -40,6 +44,19 @@ export default function App() {
     splitPane, splitAndOpenTab, closePane, setRatio,
     openTab, closeTab, setActiveTab, moveTab,
   } = usePaneStore()
+
+  // Tab content lives here, outside the pane tree, so that splitting, closing a
+  // pane or moving a tab never unmounts a terminal and kills its SSH session.
+  const openTabs = useMemo(() => collectTabs(root), [root])
+  const knownTabIds = useRef<Set<string>>(new Set())
+
+  useEffect(() => {
+    const ids = new Set(openTabs.map(t => t.id))
+    for (const id of knownTabIds.current) {
+      if (!ids.has(id)) releaseSurface(id)
+    }
+    knownTabIds.current = ids
+  }, [openTabs])
 
   const handleOpenTab = useCallback((server: ServerConfig, type: TabType) => {
     openTab(activePaneId, server, type)
@@ -92,6 +109,18 @@ export default function App() {
           onOpenCompanion={handleOpenCompanion}
         />
       </div>
+
+      {openTabs.map(tab => {
+        const server = servers.find(s => s.id === tab.serverId)
+        if (!server) return null
+        return createPortal(
+          tab.type === 'terminal' && tab.sessionId
+            ? <Terminal server={server} sessionId={tab.sessionId} />
+            : <SftpView server={server} />,
+          getSurface(tab.id),
+          tab.id
+        )
+      })}
 
       {hostKeyRequests[0] && (
         <HostKeyPrompt request={hostKeyRequests[0]} onAnswer={answerHostKey} />

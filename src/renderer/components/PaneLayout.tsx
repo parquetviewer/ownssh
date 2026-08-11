@@ -1,9 +1,8 @@
 import React, { useRef, useCallback } from 'react'
 import { PaneNode, LeafPane, SplitPane } from '../store/usePaneStore'
 import { ServerConfig } from '../../shared/types'
+import { getSurface } from '../tab-surfaces'
 import TabBar from './TabBar'
-import Terminal from './Terminal'
-import SftpView from './SftpView'
 
 interface Props {
   node: PaneNode
@@ -100,6 +99,20 @@ function SplitView({ node, ...rest }: Props & { node: SplitPane }) {
 function LeafView({ node, servers, activePaneId, onSetActivePane, onSplitPane, onClosePane, onCloseTab, onSetActiveTab, onMoveTab, onDropServer, onOpenCompanion }: Props & { node: LeafPane }) {
   const isActive = node.id === activePaneId
   const [dragHighlight, setDragHighlight] = React.useState(false)
+  const surfaceHostRef = React.useRef<HTMLDivElement>(null)
+
+  // Adopt the surfaces of this pane's tabs and show the active one. Runs on
+  // every render: the pane can be remounted by a tree reshape, and then the
+  // surfaces have to be moved into the new host.
+  React.useLayoutEffect(() => {
+    const host = surfaceHostRef.current
+    if (!host) return
+    for (const tab of node.tabs) {
+      const surface = getSurface(tab.id)
+      if (surface.parentElement !== host) host.appendChild(surface)
+      surface.style.display = tab.id === node.activeTabId ? 'flex' : 'none'
+    }
+  })
 
   const handleDragOver = (e: React.DragEvent) => {
     const hasTab = e.dataTransfer.types.includes('tab-id')
@@ -161,26 +174,9 @@ function LeafView({ node, servers, activePaneId, onSetActivePane, onSplitPane, o
         {node.tabs.length === 0 && (
           <EmptyPane paneId={node.id} />
         )}
-        {node.tabs.map(tab => {
-          const server = servers.find(s => s.id === tab.serverId)
-          if (!server) return null
-          return (
-            <div
-              key={tab.id}
-              style={{
-                position: 'absolute', inset: 0,
-                display: tab.id === node.activeTabId ? 'flex' : 'none',
-                flexDirection: 'column',
-              }}
-            >
-              {tab.type === 'terminal' && tab.sessionId ? (
-                <Terminal server={server} sessionId={tab.sessionId} />
-              ) : tab.type === 'sftp' ? (
-                <SftpView server={server} paneId={node.id} />
-              ) : null}
-            </div>
-          )
-        })}
+        {/* Tab content is adopted into this host imperatively — see tab-surfaces.ts.
+            React must not own its children, hence the empty div. */}
+        <div ref={surfaceHostRef} style={{ position: 'absolute', inset: 0 }} />
       </div>
     </div>
   )

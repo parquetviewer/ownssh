@@ -122,6 +122,10 @@ export function writeSSH(sessionId: string, data: string): void {
 
 export function resizeSSH(sessionId: string, cols: number, rows: number): void {
   if (cols < 2 || rows < 2) return
+  const current = sizes.get(sessionId)
+  // Re-sending the same size still raises SIGWINCH on the server and makes the
+  // shell redraw its prompt — skip it.
+  if (current && current.cols === cols && current.rows === rows) return
   sizes.set(sessionId, { cols, rows })
   sessions.get(sessionId)?.shell.setWindow(rows, cols, 0, 0)
 }

@@ -62,6 +62,12 @@ function removeLeaf(root: PaneNode, id: string): PaneNode | null {
   return { ...root, first, second }
 }
 
+/** Every tab in the tree, in layout order. */
+export function collectTabs(root: PaneNode): Tab[] {
+  if (root.type === 'leaf') return root.tabs
+  return [...collectTabs(root.first), ...collectTabs(root.second)]
+}
+
 function allLeaves(root: PaneNode): LeafPane[] {
   if (root.type === 'leaf') return [root]
   return [...allLeaves(root.first), ...allLeaves(root.second)]

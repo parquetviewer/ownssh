@@ -58,25 +58,32 @@ export default function Terminal({ server, sessionId }: Props) {
     if (containerRef.current) term.open(containerRef.current)
 
     let disposed = false
+    let lastSent = ''
 
-    // Measures the container and pushes the size to the remote pty. Returns null
-    // while there is nothing usable to measure yet — right after open() the font
+    // Measures the container and applies the size to xterm. Returns null while
+    // there is nothing usable to measure yet — right after open() the font
     // metrics are not ready, and a pty left at the default 80x24 makes
     // full-screen programs (btop, htop, vim) draw into a corner.
-    const syncSize = (): TerminalSize | null => {
+    // `push` sends the size to the remote pty, and only when it really changed:
+    // a redundant window-change raises SIGWINCH and the shell redraws its
+    // prompt, which shows up as a duplicated prompt line after login.
+    const syncSize = (push = true): TerminalSize | null => {
       if (disposed) return null
       const dims = fit.proposeDimensions()
       if (!dims || !Number.isFinite(dims.cols) || !Number.isFinite(dims.rows)) return null
       if (dims.cols < 2 || dims.rows < 2) return null
       fit.fit()
-      window.api.sshResize(sessionId, dims.cols, dims.rows)
-      setSize({ cols: dims.cols, rows: dims.rows })
-      return { cols: dims.cols, rows: dims.rows }
+      const size = { cols: dims.cols, rows: dims.rows }
+      setSize(size)
+      const key = `${size.cols}x${size.rows}`
+      if (push && key !== lastSent) {
+        lastSent = key
+        window.api.sshResize(sessionId, size.cols, size.rows)
+      }
+      return size
     }
 
-    const initialSize = syncSize()
-    const raf = requestAnimationFrame(() => syncSize())
-    document.fonts?.ready.then(() => syncSize())
+    const raf = requestAnimationFrame(() => syncSize(false))
 
     term.onData(data => window.api.sshInput(sessionId, data))
 
@@ -123,10 +130,21 @@ export default function Terminal({ server, sessionId }: Props) {
     const ro = new ResizeObserver(() => syncSize())
     if (containerRef.current) ro.observe(containerRef.current)
 
-    window.api.sshConnect(server, sessionId, initialSize ?? undefined).then(result => {
+    const start = async () => {
+      // Cell size depends on the font, so measuring before the font is ready
+      // gives the wrong column count — and correcting it after login would make
+      // the shell redraw its prompt.
+      try { await document.fonts.ready } catch { /* not supported — measure as is */ }
+      if (disposed) return
+
+      const size = syncSize(false)
+      if (size) lastSent = `${size.cols}x${size.rows}`
+
+      const result = await window.api.sshConnect(server, sessionId, size ?? undefined)
+      if (disposed) return
+
       if (result.success) {
         setStatus('connected')
-        syncSize()
       } else if (result.hostKeyError) {
         setStatus('error')
         setErrorMsg('Host key not trusted')
@@ -140,7 +158,9 @@ export default function Terminal({ server, sessionId }: Props) {
         setErrorMsg(result.error ?? 'Connection failed')
         term.write(`\r\n\x1b[31m[${result.error}]\x1b[0m\r\n`)
       }
-    })
+    }
+
+    start()
 
     return () => {
       disposed = true

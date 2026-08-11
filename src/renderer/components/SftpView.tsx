@@ -1,10 +1,9 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react'
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import { ServerConfig, SftpEntry } from '../../shared/types'
 
 interface Props {
   server: ServerConfig
-  paneId: string
 }
 
 interface UploadItem {
@@ -18,6 +17,12 @@ interface UploadItem {
 }
 
 type BulkConflictChoice = 'replace-all' | 'skip-all' | 'cancel'
+
+type SortColumn = 'name' | 'size' | 'mtime'
+interface SortState {
+  column: SortColumn
+  dir: 'asc' | 'desc'
+}
 
 interface BulkConflictPrompt {
   conflicting: string[]
@@ -53,6 +58,7 @@ export default function SftpView({ server }: Props) {
   const [uploads, setUploads] = useState<UploadItem[]>([])
   const [bulkConflict, setBulkConflict] = useState<BulkConflictPrompt | null>(null)
   const [listCtxMenu, setListCtxMenu] = useState<{ x: number; y: number } | null>(null)
+  const [sort, setSort] = useState<SortState>({ column: 'name', dir: 'asc' })
 
   // Track current path in a ref so async callbacks see latest value without re-creating
   const currentPathRef = useRef<string | null>(null)
@@ -286,6 +292,32 @@ export default function SftpView({ server }: Props) {
 
   const canDownload = Array.from(selected).some(name => !entries.find(e => e.filename === name)?.isDirectory)
 
+  // ---- Sorting ----
+  // Directories stay grouped first regardless of the column, the way file
+  // managers do it; the chosen column orders within each group.
+  const sortedEntries = useMemo(() => {
+    const dir = sort.dir === 'asc' ? 1 : -1
+    const byName = (a: SftpEntry, b: SftpEntry) =>
+      a.filename.localeCompare(b.filename, undefined, { numeric: true, sensitivity: 'base' })
+    return [...entries].sort((a, b) => {
+      if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1
+      switch (sort.column) {
+        // Ties (directories have no size) fall back to the name so the order
+        // stays predictable instead of following the server's listing order.
+        case 'size': return (a.attrs.size - b.attrs.size) * dir || byName(a, b)
+        case 'mtime': return (a.attrs.mtime - b.attrs.mtime) * dir || byName(a, b)
+        default: return byName(a, b) * dir
+      }
+    })
+  }, [entries, sort])
+
+  const toggleSort = (column: SortColumn) => {
+    setSort(prev => prev.column === column
+      ? { column, dir: prev.dir === 'asc' ? 'desc' : 'asc' }
+      // Newest and biggest first are the useful defaults for those columns
+      : { column, dir: column === 'name' ? 'asc' : 'desc' })
+  }
+
   // ---- Context menu (rendered via portal to avoid clipping) ----
   const ctxMenuEl = listCtxMenu ? createPortal(
     <>
@@ -428,10 +460,12 @@ export default function SftpView({ server }: Props) {
         )}
         {entries.length > 0 && (
           <div className="sftp-head">
-            <span>Name</span><span style={{ textAlign: 'right' }}>Size</span><span style={{ textAlign: 'right' }}>Modified</span>
+            <SortHeader label="Name" column="name" sort={sort} onSort={toggleSort} />
+            <SortHeader label="Size" column="size" sort={sort} onSort={toggleSort} align="right" />
+            <SortHeader label="Modified" column="mtime" sort={sort} onSort={toggleSort} align="right" />
           </div>
         )}
-        {entries.map(entry => (
+        {sortedEntries.map(entry => (
           <div
             key={entry.filename}
             className={`sftp-entry ${selected.has(entry.filename) ? 'selected' : ''}`}
@@ -467,6 +501,28 @@ export default function SftpView({ server }: Props) {
 
       {ctxMenuEl}
     </div>
+  )
+}
+
+// ---- Sortable column header ----
+function SortHeader({ label, column, sort, onSort, align }: {
+  label: string
+  column: SortColumn
+  sort: SortState
+  onSort: (column: SortColumn) => void
+  align?: 'right'
+}) {
+  const active = sort.column === column
+  return (
+    <button
+      className={`sftp-head-btn${active ? ' active' : ''}`}
+      style={{ justifyContent: align === 'right' ? 'flex-end' : 'flex-start' }}
+      onClick={() => onSort(column)}
+      title={`Sort by ${label.toLowerCase()}`}
+    >
+      {label}
+      <span className="sftp-sort-arrow">{active ? (sort.dir === 'asc' ? '▲' : '▼') : ''}</span>
+    </button>
   )
 }
 
