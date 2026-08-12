@@ -127,12 +127,24 @@ input:focus, select:focus {
 .sidebar {
   width: 232px;
   min-width: 190px;
+  flex-shrink: 0;
+  position: relative;
   background: var(--bg2);
   border-right: 1px solid var(--border-soft);
   display: flex;
   flex-direction: column;
   user-select: none;
 }
+
+/* Grab strip over the right border */
+.sidebar-resizer {
+  position: absolute;
+  top: 0; right: -3px; bottom: 0;
+  width: 7px;
+  z-index: 5;
+  cursor: col-resize;
+}
+.sidebar-resizer:hover { background: linear-gradient(90deg, transparent, rgba(122, 162, 247, 0.4)); }
 
 .sidebar-header {
   padding: 14px 12px 12px;
@@ -215,13 +227,44 @@ input:focus, select:focus {
 .server-item:active { transform: translateY(1px); }
 .server-item.active { background: var(--surface2); border-color: var(--accent); }
 
-.server-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  flex-shrink: 0;
-  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.04), 0 0 10px currentColor;
+/* Wide sidebar: cards instead of rows */
+.server-list.as-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  align-content: start;
+  gap: 8px;
+  padding: 10px;
 }
+
+.server-card {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+  padding: 10px 12px;
+  cursor: pointer;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--bg3);
+  box-shadow: var(--shadow-sm);
+  transition: background 0.14s var(--ease), border-color 0.14s var(--ease), transform 0.1s var(--ease);
+}
+
+.server-card:hover { background: var(--surface); border-color: #3a4166; transform: translateY(-1px); }
+.server-card:active { transform: translateY(0); }
+.server-card.active { border-color: var(--accent); background: var(--surface2); }
+
+.server-card .server-item-actions {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  background: var(--bg3);
+  border-radius: var(--r-sm);
+}
+.server-card:hover .server-item-actions { display: flex; }
+.server-card .server-name { font-size: 13px; }
+.server-card .server-host { font-size: 10px; }
 
 .server-info { flex: 1; min-width: 0; }
 .server-name {

@@ -1,5 +1,6 @@
 import React, { useState, useRef, useMemo } from 'react'
 import { ServerConfig } from '../../shared/types'
+import ServerIcon, { SERVER_ICONS, iconForServer } from './ServerIcon'
 
 interface Props {
   initial?: Partial<ServerConfig>
@@ -152,6 +153,7 @@ export default function ServerForm({ initial, servers, onSave, onClose }: Props)
       passphrase: form.passphrase,
       initialPath: form.initialPath?.trim(),
       color: form.color ?? randomColor(),
+      icon: form.icon,
       createdAt: initial?.createdAt ?? Date.now(),
       updatedAt: Date.now(),
     })
@@ -270,6 +272,32 @@ export default function ServerForm({ initial, servers, onSave, onClose }: Props)
                   }}
                 />
               ))}
+            </div>
+          </div>
+
+          <div className="form-group">
+            <label>Icon</label>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {SERVER_ICONS.map(name => {
+                const selected = (form.icon ?? iconForServer(form.id ?? '')) === name
+                return (
+                  <button
+                    key={name}
+                    type="button"
+                    title={name}
+                    onClick={() => set('icon', name)}
+                    style={{
+                      padding: 2,
+                      borderRadius: 9,
+                      border: `1px solid ${selected ? 'var(--accent)' : 'transparent'}`,
+                      background: selected ? 'rgba(122,162,247,0.12)' : 'transparent',
+                      lineHeight: 0,
+                    }}
+                  >
+                    <ServerIcon icon={name} seed={name} color={form.color} size={28} />
+                  </button>
+                )
+              })}
             </div>
           </div>
 

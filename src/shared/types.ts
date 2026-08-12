@@ -12,6 +12,8 @@ export interface ServerConfig {
   /** Directory both the shell and the SFTP panel start in. Empty = server default. */
   initialPath?: string
   color?: string
+  /** Glyph id from ServerIcon; falls back to one derived from the server id. */
+  icon?: string
   group?: string
   createdAt: number
   updatedAt: number

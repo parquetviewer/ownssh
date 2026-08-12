@@ -1,8 +1,9 @@
-import { useState, useMemo } from 'react'
+import React, { useState, useMemo, useEffect } from 'react'
 import { ServerConfig } from '../../shared/types'
 import { TabType } from '../store/usePaneStore'
 import ServerForm from './ServerForm'
 import SyncSettings from './SyncSettings'
+import ServerIcon from './ServerIcon'
 
 interface Props {
   servers: ServerConfig[]
@@ -47,6 +48,34 @@ function smartFilter(servers: ServerConfig[], query: string): ServerConfig[] {
 export default function Sidebar({ servers, activeServerId, onOpenTab, onSaveServer, onDeleteServer, onReloadServers }: Props) {
   const [formOpen, setFormOpen] = useState(false)
   const [syncOpen, setSyncOpen] = useState(false)
+  const [width, setWidth] = useState(() => Number(localStorage.getItem('sidebar-width')) || 232)
+
+  useEffect(() => { localStorage.setItem('sidebar-width', String(width)) }, [width])
+
+  // Wide enough for two columns — switch from rows to cards
+  const grid = width >= 380
+
+  const startResize = (e: React.MouseEvent) => {
+    e.preventDefault()
+    const startX = e.clientX
+    const startWidth = width
+
+    const onMove = (ev: MouseEvent) => {
+      const max = Math.min(window.innerWidth * 0.6, 900)
+      setWidth(Math.max(190, Math.min(max, startWidth + ev.clientX - startX)))
+    }
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+      document.body.style.cursor = ''
+      document.body.style.userSelect = ''
+    }
+
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }
   const [editServer, setEditServer] = useState<ServerConfig | null>(null)
   const [contextMenu, setContextMenu] = useState<{ server: ServerConfig; x: number; y: number } | null>(null)
   const [search, setSearch] = useState('')
@@ -65,7 +94,13 @@ export default function Sidebar({ servers, activeServerId, onOpenTab, onSaveServ
   const closeCtx = () => setContextMenu(null)
 
   return (
-    <aside className="sidebar">
+    <aside className="sidebar" style={{ width }}>
+      <div
+        className="sidebar-resizer"
+        onMouseDown={startResize}
+        onDoubleClick={() => setWidth(w => (w >= 380 ? 232 : 460))}
+        title="Drag to resize · double-click to switch layout"
+      />
       <div className="sidebar-header">
         <div className="sidebar-title">
           <div className="app-mark">❯</div>
@@ -110,7 +145,7 @@ export default function Sidebar({ servers, activeServerId, onOpenTab, onSaveServ
         )}
       </div>
 
-      <div className="server-list" onClick={closeCtx}>
+      <div className={`server-list${grid ? ' as-grid' : ''}`} onClick={closeCtx}>
         {servers.length === 0 && (
           <div style={{ padding: '20px 12px', color: 'var(--text-dim)', fontSize: 12, textAlign: 'center' }}>
             No servers yet.<br/>Click + to add one.
@@ -130,17 +165,17 @@ export default function Sidebar({ servers, activeServerId, onOpenTab, onSaveServ
               e.dataTransfer.setData('server-type', 'terminal')
               e.dataTransfer.effectAllowed = 'copy'
             }}
-            className={`server-item ${activeServerId === s.id ? 'active' : ''}`}
+            className={`${grid ? 'server-card' : 'server-item'} ${activeServerId === s.id ? 'active' : ''}`}
             onClick={() => onOpenTab(s, 'terminal')}
             onContextMenu={e => { e.preventDefault(); setContextMenu({ server: s, x: e.clientX, y: e.clientY }) }}
           >
-            <div className="server-dot" style={{ background: s.color ?? '#7aa2f7' }} />
+            <ServerIcon icon={s.icon} seed={s.id} color={s.color} size={grid ? 36 : 26} />
             <div className="server-info">
               <div className="server-name">
                 <HighlightMatch text={s.name} query={search} />
               </div>
               <div className="server-host">
-                <HighlightMatch text={`${s.username}@${s.host}:${s.port}`} query={search} />
+                <HighlightMatch text={grid ? `${s.username}@${s.host}` : `${s.username}@${s.host}:${s.port}`} query={search} />
               </div>
             </div>
             <div className="server-item-actions">
