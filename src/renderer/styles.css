@@ -136,15 +136,32 @@ input:focus, select:focus {
   user-select: none;
 }
 
-/* Grab strip over the right border */
+/* Grab strip over the right border. Wider than it looks so it is easy to hit,
+   and it lights up as a crisp line so it reads as a handle rather than a
+   border that happens to be there. */
 .sidebar-resizer {
   position: absolute;
-  top: 0; right: -3px; bottom: 0;
-  width: 7px;
+  top: 0; right: -4px; bottom: 0;
+  width: 9px;
   z-index: 5;
   cursor: col-resize;
 }
-.sidebar-resizer:hover { background: linear-gradient(90deg, transparent, rgba(122, 162, 247, 0.4)); }
+
+.sidebar-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0; bottom: 0; left: 4px;
+  width: 2px;
+  border-radius: 2px;
+  background: transparent;
+  transition: background 0.15s var(--ease), box-shadow 0.15s var(--ease);
+}
+
+.sidebar-resizer:hover::after,
+.sidebar-resizer:active::after {
+  background: var(--accent);
+  box-shadow: 0 0 10px rgba(122, 162, 247, 0.55);
+}
 
 .sidebar-header {
   padding: 14px 12px 12px;
