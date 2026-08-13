@@ -96,14 +96,19 @@ export default function Terminal({ server, sessionId }: Props) {
       if (ev.type === 'keydown' && appModifier && ev.shiftKey && ev.code === 'KeyE') {
         return false
       }
+      // Clipboard shortcuts are also browser shortcuts: returning false only
+      // stops xterm from processing the key, so without preventDefault the
+      // engine pastes into xterm's textarea as well and the text arrives twice.
       // Ctrl+Shift+C — copy selection
       if (ev.type === 'keydown' && ev.ctrlKey && ev.shiftKey && ev.code === 'KeyC') {
+        ev.preventDefault()
         const sel = term.getSelection()
         if (sel) navigator.clipboard.writeText(sel)
         return false
       }
       // Ctrl+Shift+V — paste
       if (ev.type === 'keydown' && ev.ctrlKey && ev.shiftKey && ev.code === 'KeyV') {
+        ev.preventDefault()
         navigator.clipboard.readText().then(text => {
           if (text) window.api.sshInput(sessionId, text)
         })
@@ -113,6 +118,7 @@ export default function Terminal({ server, sessionId }: Props) {
       if (ev.type === 'keydown' && ev.ctrlKey && !ev.shiftKey && ev.code === 'KeyC') {
         const sel = term.getSelection()
         if (sel) {
+          ev.preventDefault()
           navigator.clipboard.writeText(sel)
           term.clearSelection()
           return false
