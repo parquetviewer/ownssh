@@ -12,6 +12,21 @@ interface Props {
 
 type Status = 'connecting' | 'connected' | 'disconnected' | 'error' | 'auth-error'
 
+// Paste through xterm instead of writing the clipboard straight to the session.
+// xterm turns the line breaks into CR and, when the remote shell asked for
+// bracketed paste, wraps the text in \e[200~ … \e[201~ — that wrapper is what
+// makes the shell drop a multi-line block onto the prompt as one block to run
+// with Enter. Sent raw, every line runs the moment it arrives, so the first
+// `sudo` of a copied install snippet reads the next line as its password and
+// the rest of the block is lost. The text still reaches the session through
+// the terminal's onData handler.
+function pasteFromClipboard(term: XTerm | null) {
+  if (!term) return
+  navigator.clipboard.readText()
+    .then(text => { if (text) term.paste(text) })
+    .catch(() => { /* clipboard unreadable — nothing to paste */ })
+}
+
 export default function Terminal({ server, sessionId }: Props) {
   const containerRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<XTerm | null>(null)
@@ -109,9 +124,7 @@ export default function Terminal({ server, sessionId }: Props) {
       // Ctrl+Shift+V — paste
       if (ev.type === 'keydown' && ev.ctrlKey && ev.shiftKey && ev.code === 'KeyV') {
         ev.preventDefault()
-        navigator.clipboard.readText().then(text => {
-          if (text) window.api.sshInput(sessionId, text)
-        })
+        pasteFromClipboard(term)
         return false
       }
       // Ctrl+C: if text is selected → copy; otherwise send SIGINT as usual
@@ -272,9 +285,7 @@ export default function Terminal({ server, sessionId }: Props) {
             termRef.current?.clearSelection()
           } else {
             // Right-click without selection → paste
-            navigator.clipboard.readText().then(text => {
-              if (text) window.api.sshInput(sessionId, text)
-            })
+            pasteFromClipboard(termRef.current)
           }
         }}
       />
