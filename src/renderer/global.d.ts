@@ -51,7 +51,10 @@ declare global {
       fileStopWatch(localPath: string): Promise<void>
       onFileChanged(cb: (localPath: string, remotePath: string, server: ServerConfig) => void): () => void
 
-      sftpStartDrag(server: ServerConfig, remotePath: string): Promise<void>
+      /** Downloads the file to a temp copy and returns its path. */
+      sftpPrepareDrag(server: ServerConfig, remotePath: string): Promise<string>
+      /** Hands a prepared local file to the OS drag — call it while the gesture is live. */
+      sftpStartDrag(localPath: string): Promise<void>
 
       sftpUploadWithProgress(server: ServerConfig, localPath: string, remotePath: string, uploadId: string): Promise<void>
       onUploadProgress(cb: (uploadId: string, pct: number, transferred: number, total: number) => void): () => void

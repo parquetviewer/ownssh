@@ -62,6 +62,7 @@ export default function SftpView({ server }: Props) {
   const [pendingDelete, setPendingDelete] = useState<string[] | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [sort, setSort] = useState<SortState>({ column: 'name', dir: 'asc' })
+  const [dragPrep, setDragPrep] = useState<{ filename: string; ready: boolean } | null>(null)
 
   // Track current path in a ref so async callbacks see latest value without re-creating
   const currentPathRef = useRef<string | null>(null)
@@ -205,12 +206,41 @@ export default function SftpView({ server }: Props) {
   }
 
   // ---- Drag from SFTP → OS ----
+  // The OS drags files, not remote paths, so the file has to be fetched before
+  // the drag can start — and it can only start while the button is still held.
+  // Small files make it in time and the drag begins under the pointer. Bigger
+  // ones outlive the gesture: the copy is kept, so the same file dragged again
+  // starts at once, and the hint below says so.
+  const dragHeld = useRef(false)
+
+  useEffect(() => {
+    const release = () => { dragHeld.current = false }
+    window.addEventListener('mouseup', release)
+    return () => window.removeEventListener('mouseup', release)
+  }, [])
+
   const handleDragStart = async (e: React.DragEvent, entry: SftpEntry) => {
     if (entry.isDirectory) return
+    // The HTML5 drag carries nothing the OS can drop; the native one replaces it
     e.preventDefault()
     const fullPath = `${currentPath === '/' ? '' : currentPath}/${entry.filename}`
-    try { await window.api.sftpStartDrag(server, fullPath) }
-    catch (err: unknown) { setError(err instanceof Error ? err.message : String(err)) }
+    dragHeld.current = true
+    setDragPrep({ filename: entry.filename, ready: false })
+    try {
+      const localPath = await window.api.sftpPrepareDrag(server, fullPath)
+      if (dragHeld.current) {
+        setDragPrep(null)
+        await window.api.sftpStartDrag(localPath)
+      } else {
+        // Button already released — starting the drag now would drop the file
+        // wherever the pointer happens to sit.
+        setDragPrep({ filename: entry.filename, ready: true })
+        setTimeout(() => setDragPrep(prev => prev?.ready ? null : prev), 6000)
+      }
+    } catch (err: unknown) {
+      setDragPrep(null)
+      setError(err instanceof Error ? err.message : String(err))
+    }
   }
 
   const handleDragOverPanel = (e: React.DragEvent) => {
@@ -437,6 +467,25 @@ export default function SftpView({ server }: Props) {
         }}>
           <div style={{ fontSize: 20, color: 'var(--accent)', fontWeight: 600 }}>
             Drop to upload → {currentPath ?? '…'}
+          </div>
+        </div>
+      )}
+
+      {/* Drag preparation hint — floats so the list does not shift mid-drag */}
+      {dragPrep && (
+        <div style={{
+          position: 'absolute', bottom: 14, left: 0, right: 0, zIndex: 55,
+          display: 'flex', justifyContent: 'center', pointerEvents: 'none',
+        }}>
+          <div style={{
+            display: 'flex', alignItems: 'center', gap: 8, padding: '7px 14px',
+            background: 'var(--bg3)', border: '1px solid var(--border)',
+            borderRadius: 'var(--r-md)', fontSize: 12,
+            boxShadow: '0 8px 24px rgba(0,0,0,0.45)',
+          }}>
+            {dragPrep.ready
+              ? <><span style={{ color: 'var(--green)' }}>✓</span><span><b>{dragPrep.filename}</b> is ready — drag it again to drop it</span></>
+              : <><Spinner /><span>Fetching <b>{dragPrep.filename}</b> — keep holding to drop it</span></>}
           </div>
         </div>
       )}

@@ -172,6 +172,18 @@ export function sftpStat(server: ServerConfig, remotePath: string): Promise<bool
   })).catch(() => false)
 }
 
+/** Size and mtime of a remote file, or null when it is missing or unreadable. */
+export function sftpStatAttrs(
+  server: ServerConfig,
+  remotePath: string
+): Promise<{ size: number; mtime: number } | null> {
+  return withSftp(server, sftp => new Promise<{ size: number; mtime: number } | null>(resolve => {
+    sftp.stat(remotePath, (err, stats) =>
+      resolve(err ? null : { size: stats.size ?? 0, mtime: stats.mtime ?? 0 })
+    )
+  })).catch(() => null)
+}
+
 export function sftpIsDirectory(server: ServerConfig, remotePath: string): Promise<boolean> {
   return withSftp(server, sftp => new Promise<boolean>(resolve => {
     sftp.stat(remotePath, (err, stats) => resolve(!err && stats.isDirectory()))

@@ -1,6 +1,7 @@
 import { app, BrowserWindow, ipcMain, dialog, shell, nativeImage } from 'electron'
 import path from 'path'
 import fs from 'fs'
+import { createHash } from 'crypto'
 import { SFTPWrapper } from 'ssh2'
 import { ServerConfig, TerminalSize } from '../shared/types'
 import { getServers, saveServer, deleteServer } from './store'
@@ -9,7 +10,7 @@ import { encodePairing, decodePairing } from './pairing'
 import { syncNow, isSyncConfigured } from './sync'
 import {
   connectSSH, connectSSHWithPassword, disconnectSSH, disconnectAllSessions, forgetSession, writeSSH, resizeSSH,
-  sftpList, sftpStat, sftpDownload, sftpUpload, sftpMkdir, sftpDelete, sftpRename,
+  sftpList, sftpStat, sftpStatAttrs, sftpDownload, sftpUpload, sftpMkdir, sftpDelete, sftpRename,
   sftpGetHomeDir,
 } from './ssh-manager'
 import { withSftp, closeAllConnections } from './ssh-pool'
@@ -85,6 +86,8 @@ app.whenReady().then(() => {
 
 function shutdown() {
   cleanupAllWatchers()
+  // The copies kept for re-dragging are only useful while the app runs
+  try { fs.rmSync(path.join(getTempDir(), 'drag'), { recursive: true, force: true }) } catch { /* in use — leave it */ }
   disconnectAllSessions()
   closeAllConnections()
 }
@@ -214,17 +217,45 @@ ipcMain.handle('file:stopWatch', (_e, localPath: string) => {
 })
 
 // --- IPC: Drag from SFTP to OS ---
-ipcMain.handle('sftp:startDrag', async (_e, server: ServerConfig, remotePath: string) => {
+// Split in two on purpose. The OS can only pick up a drag while the mouse
+// gesture that started it is still live, and it can only drag a file that is
+// already on disk. Downloading inside the drag handler, the way this used to
+// work, spends that whole window on the transfer: by the time startDrag() ran
+// the button was long released and nothing was ever dragged. So the renderer
+// fetches the copy first and starts the drag as its own immediate call.
+ipcMain.handle('sftp:prepareDrag', async (_e, server: ServerConfig, remotePath: string) => {
   const filename = path.basename(remotePath)
-  const dir = path.join(getTempDir(), server.host.replace(/[^a-z0-9]/gi, '_'))
+  // Keyed by the full remote path — one host can hold same-named files in
+  // different directories, and the drop must not hand over the wrong one.
+  const key = createHash('sha1').update(`${server.id}:${remotePath}`).digest('hex').slice(0, 12)
+  const dir = path.join(getTempDir(), 'drag', key)
   fs.mkdirSync(dir, { recursive: true })
   const localPath = path.join(dir, filename)
 
+  const remote = await sftpStatAttrs(server, remotePath)
+  if (!remote) throw new Error(`Cannot read ${remotePath}`)
+
+  // The copy left by an earlier drag is reused while it still matches the
+  // remote file, which is what makes a second drag of the same file start
+  // instantly. Downloads carry the remote mtime over so this can be compared;
+  // servers that report no mtime just get re-downloaded.
+  const local = fs.existsSync(localPath) ? fs.statSync(localPath) : null
+  const fresh = local !== null && remote.mtime > 0
+    && local.size === remote.size
+    && Math.abs(local.mtimeMs / 1000 - remote.mtime) < 2
+
+  if (!fresh) {
+    await sftpDownload(server, remotePath, localPath)
+    if (remote.mtime > 0) fs.utimesSync(localPath, remote.mtime, remote.mtime)
+  }
+  return localPath
+})
+
+ipcMain.handle('sftp:startDrag', (e, localPath: string) => {
   const icon = nativeImage.createFromPath(path.join(app.getAppPath(), 'assets', 'file-icon.png'))
   if (icon.isEmpty()) throw new Error('Drag icon is missing (assets/file-icon.png)')
-
-  await sftpDownload(server, remotePath, localPath)
-  requireWindow().webContents.startDrag({ file: localPath, icon })
+  if (!fs.existsSync(localPath)) throw new Error('The file to drag is no longer there')
+  e.sender.startDrag({ file: localPath, icon })
 })
 
 // --- IPC: Upload dropped OS files/dirs to remote (with progress, recursive) ---
