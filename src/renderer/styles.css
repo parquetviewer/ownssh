@@ -553,6 +553,9 @@ input:focus, select:focus {
   gap: 10px;
   padding: 5px 16px;
   cursor: pointer;
+  /* Shift-clicking a range would otherwise drag the browser's text selection
+     across the rows on top of it */
+  user-select: none;
   transition: background 0.1s var(--ease), box-shadow 0.1s var(--ease);
   font-size: 12.5px;
   border-left: 2px solid transparent;

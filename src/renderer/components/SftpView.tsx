@@ -68,6 +68,9 @@ export default function SftpView({ server }: Props) {
   const currentPathRef = useRef<string | null>(null)
   useEffect(() => { currentPathRef.current = currentPath }, [currentPath])
 
+  // The entry a shift-range is measured from — see selectEntry
+  const anchorRef = useRef<string | null>(null)
+
   const dropRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -104,6 +107,7 @@ export default function SftpView({ server }: Props) {
       setCurrentPath(p)
       setPathInput(p)
       setSelected(new Set())
+      anchorRef.current = null
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
@@ -132,14 +136,6 @@ export default function SftpView({ server }: Props) {
     const fullPath = `${currentPath === '/' ? '' : currentPath}/${entry.filename}`
     try { await window.api.fileOpen(server, fullPath) }
     catch (e: unknown) { setError(e instanceof Error ? e.message : String(e)) }
-  }
-
-  const toggleSelect = (filename: string, e: React.MouseEvent) => {
-    if (e.shiftKey || e.ctrlKey || e.metaKey) {
-      setSelected(prev => { const s = new Set(prev); s.has(filename) ? s.delete(filename) : s.add(filename); return s })
-    } else {
-      setSelected(new Set([filename]))
-    }
   }
 
   const handleDownload = async () => {
@@ -370,6 +366,33 @@ export default function SftpView({ server }: Props) {
       : { column, dir: column === 'name' ? 'asc' : 'desc' })
   }
 
+  // ---- Selection ----
+  // Lives below the sorting because a shift-range covers what is on screen, so
+  // it is measured over the sorted order rather than the server's listing.
+  // Plain and ctrl clicks move the anchor, shift ones leave it where it is —
+  // that is what lets the same range be stretched and shrunk from one end.
+  const selectEntry = (filename: string, e: React.MouseEvent) => {
+    const additive = e.ctrlKey || e.metaKey
+    const from = sortedEntries.findIndex(en => en.filename === anchorRef.current)
+    const to = sortedEntries.findIndex(en => en.filename === filename)
+
+    // Shift with no anchor to measure from — first click in a folder, or the
+    // anchor is gone after a refresh — has no range to draw and starts one.
+    if (e.shiftKey && from !== -1 && to !== -1) {
+      const range = sortedEntries.slice(Math.min(from, to), Math.max(from, to) + 1).map(en => en.filename)
+      // Ctrl+Shift adds the range to the selection, plain Shift replaces it
+      setSelected(prev => new Set(additive ? [...prev, ...range] : range))
+      return
+    }
+
+    anchorRef.current = filename
+    if (additive) {
+      setSelected(prev => { const s = new Set(prev); s.has(filename) ? s.delete(filename) : s.add(filename); return s })
+    } else {
+      setSelected(new Set([filename]))
+    }
+  }
+
   // ---- Context menu (rendered via portal to avoid clipping) ----
   const ctxMenuEl = listCtxMenu ? createPortal(
     <>
@@ -591,14 +614,17 @@ export default function SftpView({ server }: Props) {
             key={entry.filename}
             className={`sftp-entry ${selected.has(entry.filename) ? 'selected' : ''}`}
             draggable={!entry.isDirectory}
-            onClick={e => toggleSelect(entry.filename, e)}
+            onClick={e => selectEntry(entry.filename, e)}
             onDoubleClick={() => handleDoubleClick(entry)}
             onDragStart={e => handleDragStart(e, entry)}
             onContextMenu={e => {
               e.preventDefault()
               e.stopPropagation()
               // Keep a multi-selection intact, otherwise select what was clicked
-              if (!selected.has(entry.filename)) setSelected(new Set([entry.filename]))
+              if (!selected.has(entry.filename)) {
+                setSelected(new Set([entry.filename]))
+                anchorRef.current = entry.filename
+              }
               setEntryCtxMenu({ x: e.clientX, y: e.clientY, filename: entry.filename })
             }}
             title="Double-click to open/edit • Right-click for actions"
