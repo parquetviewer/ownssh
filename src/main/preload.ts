@@ -97,6 +97,6 @@ contextBridge.exposeInMainWorld('api', {
   // Upload with progress
   sftpUploadWithProgress: (server: ServerConfig, localPath: string, remotePath: string, uploadId: string): Promise<void> =>
     ipcRenderer.invoke('sftp:uploadWithProgress', server, localPath, remotePath, uploadId),
-  onUploadProgress: (cb: (uploadId: string, pct: number, transferred: number, total: number) => void) =>
-    subscribe<[string, number, number, number]>('sftp:uploadProgress', cb),
+  onUploadProgress: (cb: (uploadId: string, pct: number, transferred: number, total: number, file: string) => void) =>
+    subscribe<[string, number, number, number, string]>('sftp:uploadProgress', cb),
 })

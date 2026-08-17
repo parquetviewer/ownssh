@@ -267,12 +267,25 @@ ipcMain.handle('sftp:uploadWithProgress', async (e, server: ServerConfig, localP
 
   let transferred = 0
   let lastPct = -1
-  const onProgress = (bytes: number) => {
+  let lastFile = ''
+  let lastSentAt = 0
+  const onProgress = (bytes: number, localFile: string) => {
     transferred += bytes
     const pct = totalBytes > 0 ? Math.round((transferred / totalBytes) * 100) : 100
-    if (pct === lastPct || e.sender.isDestroyed()) return
+    // Named relative to what was dropped, so the renderer shows admin/models.py
+    // rather than the whole path from the drive root. A single file is its own
+    // row already and reports no name.
+    const file = localFile === localPath ? '' : toPosix(path.relative(localPath, localFile))
+
+    if (e.sender.isDestroyed()) return
+    // The percentage only moves in whole steps, and a tree can hold thousands
+    // of small files that each want to announce themselves — so a name change
+    // pushes an update only once the previous one has had a moment on screen.
+    if (pct === lastPct && (file === lastFile || Date.now() - lastSentAt < 120)) return
     lastPct = pct
-    e.sender.send('sftp:uploadProgress', uploadId, pct, transferred, totalBytes)
+    lastFile = file
+    lastSentAt = Date.now()
+    e.sender.send('sftp:uploadProgress', uploadId, pct, transferred, totalBytes, file)
   }
 
   await withSftp(server, async sftp => {
@@ -285,6 +298,11 @@ ipcMain.handle('sftp:uploadWithProgress', async (e, server: ServerConfig, localP
 })
 
 // --- Helpers for recursive directory upload ---
+
+/** Windows separators in a name that is only ever shown, never opened. */
+function toPosix(p: string): string {
+  return p.split(path.sep).join('/')
+}
 
 // Walks the same way uploadDirRecursive does — including what it leaves out,
 // so the byte total it feeds the progress bar is one the upload can reach.
@@ -306,7 +324,7 @@ function uploadFileStream(
   sftp: SFTPWrapper,
   localPath: string,
   remotePath: string,
-  onProgress: (bytes: number) => void
+  onProgress: (bytes: number, localFile: string) => void
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const readStream = fs.createReadStream(localPath)
@@ -323,7 +341,7 @@ function uploadFileStream(
 
     readStream.on('error', fail)
     writeStream.on('error', fail)
-    readStream.on('data', (chunk: string | Buffer) => onProgress(chunk.length))
+    readStream.on('data', (chunk: string | Buffer) => onProgress(chunk.length, localPath))
     writeStream.on('close', () => {
       if (settled) return
       settled = true
@@ -351,7 +369,7 @@ async function uploadDirRecursive(
   sftp: SFTPWrapper,
   localDir: string,
   remoteDir: string,
-  onProgress: (bytes: number) => void
+  onProgress: (bytes: number, localFile: string) => void
 ): Promise<void> {
   await ensureRemoteDir(sftp, remoteDir)
 

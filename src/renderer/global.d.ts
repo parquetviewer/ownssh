@@ -57,7 +57,8 @@ declare global {
       sftpStartDrag(localPath: string): Promise<void>
 
       sftpUploadWithProgress(server: ServerConfig, localPath: string, remotePath: string, uploadId: string): Promise<void>
-      onUploadProgress(cb: (uploadId: string, pct: number, transferred: number, total: number) => void): () => void
+      /** `file` is the path inside the uploaded folder, empty for a single-file upload. */
+      onUploadProgress(cb: (uploadId: string, pct: number, transferred: number, total: number, file: string) => void): () => void
     }
   }
 }

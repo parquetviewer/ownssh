@@ -14,6 +14,11 @@ interface UploadItem {
   pct: number
   status: 'pending' | 'uploading' | 'done' | 'skipped' | 'error'
   error?: string
+  /** Bytes sent so far and the total the upload was measured at. */
+  transferred?: number
+  total?: number
+  /** File inside the uploaded folder that is going over right now. */
+  currentFile?: string
 }
 
 type BulkConflictChoice = 'replace-all' | 'skip-all' | 'cancel'
@@ -86,8 +91,10 @@ export default function SftpView({ server }: Props) {
     return () => { cancelled = true }
   }, [server.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => window.api.onUploadProgress((uploadId, pct) => {
-    setUploads(prev => prev.map(u => u.id === uploadId ? { ...u, pct, status: 'uploading' } : u))
+  useEffect(() => window.api.onUploadProgress((uploadId, pct, transferred, total, file) => {
+    setUploads(prev => prev.map(u => u.id === uploadId
+      ? { ...u, pct, transferred, total, currentFile: file || undefined, status: 'uploading' }
+      : u))
   }), [])
 
   useEffect(() => window.api.onFileChanged((localPath, remotePath, srv) => {
@@ -740,16 +747,42 @@ function UploadRow({ item, onDismiss }: { item: UploadItem; onDismiss: (id: stri
   const icon = item.status === 'done' ? '✓' : item.status === 'error' ? '✕' : item.status === 'skipped' ? '⊘' : '↑'
   const label = item.status === 'error' ? `Error: ${item.error}` : item.status === 'skipped' ? 'Skipped' : item.status === 'done' ? 'Done' : `${item.pct}%`
 
+  // What is left of the total the upload was measured at. A file can grow while
+  // it is being read, so the remainder is floored instead of going negative.
+  const remaining = item.status === 'uploading' && item.total !== undefined && item.transferred !== undefined
+    ? Math.max(0, item.total - item.transferred)
+    : null
+
   return (
     <div className="sftp-notification" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 11px', background: 'var(--bg3)', border: '1px solid var(--border)', borderRadius: 'var(--r-md)', fontSize: 12 }}>
       <span style={{ color, width: 16, textAlign: 'center', flexShrink: 0 }}>{icon}</span>
-      <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.filename}</span>
+      <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 1 }}>
+        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.filename}</span>
+        {/* Only a folder upload names a file — a single one is the row itself */}
+        {item.currentFile && item.status === 'uploading' && (
+          <span
+            title={item.currentFile}
+            style={{
+              fontSize: 11, color: 'var(--text-dim)', fontFamily: 'var(--font-mono)',
+              overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+            }}
+          >{item.currentFile}</span>
+        )}
+      </div>
       {item.status === 'uploading' && (
         <div style={{ width: 120, height: 6, background: 'var(--border)', borderRadius: 3, overflow: 'hidden', flexShrink: 0 }}>
           <div style={{ height: '100%', width: `${item.pct}%`, background: 'var(--accent)', borderRadius: 3, transition: 'width 0.2s' }} />
         </div>
       )}
-      <span style={{ color, flexShrink: 0, minWidth: 36, textAlign: 'right' }}>{label}</span>
+      {/* The size sits in its own column so a long file name cannot crowd it out */}
+      <div style={{ flexShrink: 0, minWidth: 62, display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 1 }}>
+        <span style={{ color }}>{label}</span>
+        {remaining !== null && (
+          <span style={{ fontSize: 11, color: 'var(--text-dim)', fontVariantNumeric: 'tabular-nums' }}>
+            {formatSize(remaining)} left
+          </span>
+        )}
+      </div>
       {item.status !== 'uploading' && (
         <button onClick={() => onDismiss(item.id)} style={{ color: 'var(--text-dim)', fontSize: 11, flexShrink: 0 }}>✕</button>
       )}
