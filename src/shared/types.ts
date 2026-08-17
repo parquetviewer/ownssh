@@ -1,3 +1,10 @@
+/**
+ * Directory names that never travel to a server, at any depth of an upload.
+ * Regenerated build junk: it costs transfer time, and on the far side it is
+ * worse than useless — stale bytecode compiled for another interpreter.
+ */
+export const NEVER_UPLOADED_DIRS: ReadonlySet<string> = new Set(['__pycache__'])
+
 export interface ServerConfig {
   id: string
   name: string

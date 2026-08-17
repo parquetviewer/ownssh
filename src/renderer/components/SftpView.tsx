@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { createPortal } from 'react-dom'
-import { ServerConfig, SftpEntry } from '../../shared/types'
+import { ServerConfig, SftpEntry, NEVER_UPLOADED_DIRS } from '../../shared/types'
 
 interface Props {
   server: ServerConfig
@@ -266,12 +266,17 @@ export default function SftpView({ server }: Props) {
     const base = uploadTargetPath === '/' ? '' : uploadTargetPath
 
     // Build file info list — `id` doubles as the upload id the main process reports on
-    const fileInfos = files.map(f => ({
+    const dropped = files.map(f => ({
       id: `upload-${Date.now()}-${Math.random().toString(36).slice(2)}`,
       localPath: f.path,
       filename: f.name,
       remotePath: `${base}/${f.name}`,
     }))
+
+    // One dropped on its own is turned away for the same reason the recursive
+    // upload leaves behind every one it meets inside a tree
+    const refused = dropped.filter(f => NEVER_UPLOADED_DIRS.has(f.filename))
+    const fileInfos = dropped.filter(f => !NEVER_UPLOADED_DIRS.has(f.filename))
 
     // Check all conflicts simultaneously
     const existsResults = await Promise.all(
@@ -300,6 +305,7 @@ export default function SftpView({ server }: Props) {
       ...prev,
       ...toUpload.map(f => ({ ...f, pct: 0, status: 'uploading' as const })),
       ...toSkip.map(f => ({ ...f, pct: 100, status: 'skipped' as const })),
+      ...refused.map(f => ({ ...f, pct: 100, status: 'skipped' as const })),
     ])
 
     // Upload all in parallel

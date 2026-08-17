@@ -3,7 +3,7 @@ import path from 'path'
 import fs from 'fs'
 import { createHash } from 'crypto'
 import { SFTPWrapper } from 'ssh2'
-import { ServerConfig, TerminalSize } from '../shared/types'
+import { ServerConfig, TerminalSize, NEVER_UPLOADED_DIRS } from '../shared/types'
 import { getServers, saveServer, deleteServer } from './store'
 import { initVault, getIdentity, exportRootKey, adoptRootKey, getSyncState, updateSyncState } from './vault'
 import { encodePairing, decodePairing } from './pairing'
@@ -286,11 +286,14 @@ ipcMain.handle('sftp:uploadWithProgress', async (e, server: ServerConfig, localP
 
 // --- Helpers for recursive directory upload ---
 
+// Walks the same way uploadDirRecursive does — including what it leaves out,
+// so the byte total it feeds the progress bar is one the upload can reach.
 function collectFiles(dir: string): string[] {
   const result: string[] = []
   for (const entry of fs.readdirSync(dir)) {
     const full = path.join(dir, entry)
     if (fs.statSync(full).isDirectory()) {
+      if (NEVER_UPLOADED_DIRS.has(entry)) continue
       result.push(...collectFiles(full))
     } else {
       result.push(full)
@@ -357,6 +360,9 @@ async function uploadDirRecursive(
     const remoteFull = remoteDir + '/' + entry
 
     if (fs.statSync(localFull).isDirectory()) {
+      // Checked at every level, so a __pycache__ nested deep inside the tree
+      // is left behind exactly like one sitting at the top
+      if (NEVER_UPLOADED_DIRS.has(entry)) continue
       await uploadDirRecursive(sftp, localFull, remoteFull, onProgress)
     } else {
       await uploadFileStream(sftp, localFull, remoteFull, onProgress)
