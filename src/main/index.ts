@@ -59,7 +59,31 @@ function createWindow() {
   }
 }
 
+// Launching the app again should surface the copy that is already running.
+// Two instances would also be sharing one encrypted vault and one known-hosts
+// store behind each other's back, with the last writer quietly winning.
+const isPrimaryInstance = app.requestSingleInstanceLock()
+
+if (!isPrimaryInstance) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    // The window can be gone on macOS, where closing it leaves the app running
+    if (!win || win.isDestroyed()) {
+      createWindow()
+      return
+    }
+    if (win.isMinimized()) win.restore()
+    win.show()
+    win.focus()
+  })
+}
+
 app.whenReady().then(() => {
+  // The copy that lost the lock is on its way out — it must not get as far as
+  // opening the vault or putting a second window on screen.
+  if (!isPrimaryInstance) return
+
   isDev = process.env.NODE_ENV === 'development' || !app.isPackaged
 
   try {
