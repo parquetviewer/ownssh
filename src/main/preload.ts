@@ -89,10 +89,10 @@ contextBridge.exposeInMainWorld('api', {
     subscribe<[string, string, ServerConfig]>('file:changed', cb),
 
   // Drag SFTP → OS: fetch the local copy, then hand it to the OS drag
-  sftpPrepareDrag: (server: ServerConfig, remotePath: string): Promise<string> =>
-    ipcRenderer.invoke('sftp:prepareDrag', server, remotePath),
-  sftpStartDrag: (localPath: string): Promise<void> =>
-    ipcRenderer.invoke('sftp:startDrag', localPath),
+  sftpPrepareDrag: (server: ServerConfig, remotePaths: string[]): Promise<string[]> =>
+    ipcRenderer.invoke('sftp:prepareDrag', server, remotePaths),
+  sftpStartDrag: (localPaths: string[]): Promise<void> =>
+    ipcRenderer.invoke('sftp:startDrag', localPaths),
 
   // Upload with progress
   sftpUploadWithProgress: (server: ServerConfig, localPath: string, remotePath: string, uploadId: string): Promise<void> =>

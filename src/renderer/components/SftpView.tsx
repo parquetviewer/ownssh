@@ -67,7 +67,8 @@ export default function SftpView({ server }: Props) {
   const [pendingDelete, setPendingDelete] = useState<string[] | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [sort, setSort] = useState<SortState>({ column: 'name', dir: 'asc' })
-  const [dragPrep, setDragPrep] = useState<{ filename: string; ready: boolean } | null>(null)
+  // `label` is one file name, or "3 files" when a selection is being dragged
+  const [dragPrep, setDragPrep] = useState<{ label: string; ready: boolean } | null>(null)
 
   // Track current path in a ref so async callbacks see latest value without re-creating
   const currentPathRef = useRef<string | null>(null)
@@ -222,22 +223,35 @@ export default function SftpView({ server }: Props) {
     return () => window.removeEventListener('mouseup', release)
   }, [])
 
+  /** Files a drag or a download acts on: the selection, or the entry outside it. */
+  const targetFiles = (entry: SftpEntry): string[] => {
+    // Pressing an entry does not select it — the click never lands once a drag
+    // starts — so an entry outside the selection stands for itself, the way it
+    // does in a file manager.
+    const names = selected.has(entry.filename)
+      ? entries.filter(en => !en.isDirectory && selected.has(en.filename)).map(en => en.filename)
+      : [entry.filename]
+    const base = currentPath === '/' ? '' : currentPath
+    return names.map(n => `${base}/${n}`)
+  }
+
   const handleDragStart = async (e: React.DragEvent, entry: SftpEntry) => {
     if (entry.isDirectory) return
     // The HTML5 drag carries nothing the OS can drop; the native one replaces it
     e.preventDefault()
-    const fullPath = `${currentPath === '/' ? '' : currentPath}/${entry.filename}`
+    const paths = targetFiles(entry)
+    const label = paths.length > 1 ? `${paths.length} files` : entry.filename
     dragHeld.current = true
-    setDragPrep({ filename: entry.filename, ready: false })
+    setDragPrep({ label, ready: false })
     try {
-      const localPath = await window.api.sftpPrepareDrag(server, fullPath)
+      const localPaths = await window.api.sftpPrepareDrag(server, paths)
       if (dragHeld.current) {
         setDragPrep(null)
-        await window.api.sftpStartDrag(localPath)
+        await window.api.sftpStartDrag(localPaths)
       } else {
-        // Button already released — starting the drag now would drop the file
+        // Button already released — starting the drag now would drop the files
         // wherever the pointer happens to sit.
-        setDragPrep({ filename: entry.filename, ready: true })
+        setDragPrep({ label, ready: true })
         setTimeout(() => setDragPrep(prev => prev?.ready ? null : prev), 6000)
       }
     } catch (err: unknown) {
@@ -520,8 +534,8 @@ export default function SftpView({ server }: Props) {
             boxShadow: '0 8px 24px rgba(0,0,0,0.45)',
           }}>
             {dragPrep.ready
-              ? <><span style={{ color: 'var(--green)' }}>✓</span><span><b>{dragPrep.filename}</b> is ready — drag it again to drop it</span></>
-              : <><Spinner /><span>Fetching <b>{dragPrep.filename}</b> — keep holding to drop it</span></>}
+              ? <><span style={{ color: 'var(--green)' }}>✓</span><span><b>{dragPrep.label}</b> — ready, drag again to drop</span></>
+              : <><Spinner /><span>Fetching <b>{dragPrep.label}</b> — keep holding to drop</span></>}
           </div>
         </div>
       )}

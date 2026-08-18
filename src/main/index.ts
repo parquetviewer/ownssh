@@ -247,7 +247,15 @@ ipcMain.handle('file:stopWatch', (_e, localPath: string) => {
 // work, spends that whole window on the transfer: by the time startDrag() ran
 // the button was long released and nothing was ever dragged. So the renderer
 // fetches the copy first and starts the drag as its own immediate call.
-ipcMain.handle('sftp:prepareDrag', async (_e, server: ServerConfig, remotePath: string) => {
+ipcMain.handle('sftp:prepareDrag', async (_e, server: ServerConfig, remotePaths: string[]) => {
+  // One at a time: the whole selection travels over the same connection, and
+  // firing every download at once would only make them queue somewhere deeper.
+  const localPaths: string[] = []
+  for (const remotePath of remotePaths) localPaths.push(await prepareDragCopy(server, remotePath))
+  return localPaths
+})
+
+async function prepareDragCopy(server: ServerConfig, remotePath: string): Promise<string> {
   const filename = path.basename(remotePath)
   // Keyed by the full remote path — one host can hold same-named files in
   // different directories, and the drop must not hand over the wrong one.
@@ -273,13 +281,17 @@ ipcMain.handle('sftp:prepareDrag', async (_e, server: ServerConfig, remotePath: 
     if (remote.mtime > 0) fs.utimesSync(localPath, remote.mtime, remote.mtime)
   }
   return localPath
-})
+}
 
-ipcMain.handle('sftp:startDrag', (e, localPath: string) => {
+ipcMain.handle('sftp:startDrag', (e, localPaths: string[]) => {
+  if (localPaths.length === 0) return
   const icon = nativeImage.createFromPath(path.join(app.getAppPath(), 'assets', 'file-icon.png'))
   if (icon.isEmpty()) throw new Error('Drag icon is missing (assets/file-icon.png)')
-  if (!fs.existsSync(localPath)) throw new Error('The file to drag is no longer there')
-  e.sender.startDrag({ file: localPath, icon })
+  const missing = localPaths.find(p => !fs.existsSync(p))
+  if (missing) throw new Error(`${path.basename(missing)} is no longer there to drag`)
+  // `files` is what carries a multi-file drag; `file` is the required single
+  // form and is ignored when both are given.
+  e.sender.startDrag({ file: localPaths[0], files: localPaths, icon })
 })
 
 // --- IPC: Upload dropped OS files/dirs to remote (with progress, recursive) ---
