@@ -204,11 +204,57 @@ ipcMain.handle('sftp:stat', (_e, server: ServerConfig, remotePath: string) => sf
 ipcMain.handle('sftp:list', (_e, server: ServerConfig, remotePath: string) =>
   sftpList(server, remotePath)
 )
-ipcMain.handle('sftp:download', async (_e, server: ServerConfig, remotePath: string) => {
-  const { filePath } = await dialog.showSaveDialog(requireWindow(), {
-    defaultPath: path.basename(remotePath),
+ipcMain.handle('sftp:download', async (_e, server: ServerConfig, remotePaths: string[]) => {
+  if (remotePaths.length === 0) return { saved: 0, skipped: 0 }
+
+  // A single file gets Save as, so it can be renamed on the way out. Several
+  // ask once for a folder — a dialog per file is what this used to do, and it
+  // made downloading a selection a chore.
+  if (remotePaths.length === 1) {
+    const { filePath } = await dialog.showSaveDialog(requireWindow(), {
+      defaultPath: path.basename(remotePaths[0]),
+    })
+    if (!filePath) return { saved: 0, skipped: 0 }
+    await sftpDownload(server, remotePaths[0], filePath)
+    return { saved: 1, skipped: 0 }
+  }
+
+  const { filePaths } = await dialog.showOpenDialog(requireWindow(), {
+    title: `Save ${remotePaths.length} files to…`,
+    buttonLabel: 'Save here',
+    properties: ['openDirectory', 'createDirectory'],
   })
-  if (filePath) await sftpDownload(server, remotePath, filePath)
+  const dir = filePaths[0]
+  if (!dir) return { saved: 0, skipped: 0 }
+
+  const targets = remotePaths.map(r => ({ remote: r, local: path.join(dir, path.basename(r)) }))
+
+  // Save as warns about overwriting on its own; picking a folder does not, so
+  // ask once here rather than quietly writing over what is already down there.
+  const clashes = targets.filter(t => fs.existsSync(t.local))
+  let replace = true
+  if (clashes.length > 0) {
+    const shown = clashes.slice(0, 6).map(t => path.basename(t.local))
+    const { response } = await dialog.showMessageBox(requireWindow(), {
+      type: 'question',
+      buttons: ['Replace', 'Skip those', 'Cancel'],
+      defaultId: 0,
+      cancelId: 2,
+      message: `${clashes.length} of ${targets.length} files are already in that folder`,
+      detail: shown.join('\n') + (clashes.length > shown.length ? `\n…and ${clashes.length - shown.length} more` : ''),
+    })
+    if (response === 2) return { saved: 0, skipped: 0 }
+    replace = response === 0
+  }
+
+  let saved = 0
+  let skipped = 0
+  for (const t of targets) {
+    if (!replace && fs.existsSync(t.local)) { skipped += 1; continue }
+    await sftpDownload(server, t.remote, t.local)
+    saved += 1
+  }
+  return { saved, skipped }
 })
 ipcMain.handle('sftp:upload', async (_e, server: ServerConfig, remotePath: string) => {
   const { filePaths } = await dialog.showOpenDialog(requireWindow(), { properties: ['openFile'] })

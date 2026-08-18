@@ -147,11 +147,15 @@ export default function SftpView({ server }: Props) {
   }
 
   const handleDownload = async () => {
-    for (const name of selected) {
-      const entry = entries.find(e => e.filename === name)
-      if (!entry || entry.isDirectory) continue
-      await window.api.sftpDownload(server, `${currentPath === '/' ? '' : currentPath}/${name}`)
-    }
+    const base = currentPath === '/' ? '' : currentPath
+    // Handed over in one call: the main process asks for a destination once for
+    // the whole set instead of once per file. Folders are not downloadable.
+    const paths = entries
+      .filter(e => !e.isDirectory && selected.has(e.filename))
+      .map(e => `${base}/${e.filename}`)
+    if (paths.length === 0) return
+    try { await window.api.sftpDownload(server, paths) }
+    catch (err: unknown) { setError(err instanceof Error ? err.message : String(err)) }
   }
 
   const handleUpload = async () => {

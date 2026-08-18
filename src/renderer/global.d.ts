@@ -40,7 +40,8 @@ declare global {
       sftpHomeDir(server: ServerConfig): Promise<string>
       sftpStat(server: ServerConfig, remotePath: string): Promise<boolean>
       sftpList(server: ServerConfig, remotePath: string): Promise<SftpEntry[]>
-      sftpDownload(server: ServerConfig, remotePath: string): Promise<void>
+      /** One file asks where to save it, several ask once for a folder. */
+      sftpDownload(server: ServerConfig, remotePaths: string[]): Promise<{ saved: number; skipped: number }>
       sftpUpload(server: ServerConfig, remotePath: string): Promise<void>
       sftpMkdir(server: ServerConfig, remotePath: string): Promise<void>
       sftpDelete(server: ServerConfig, remotePath: string): Promise<void>

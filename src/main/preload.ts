@@ -67,8 +67,8 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.invoke('sftp:stat', server, remotePath),
   sftpList: (server: ServerConfig, remotePath: string): Promise<SftpEntry[]> =>
     ipcRenderer.invoke('sftp:list', server, remotePath),
-  sftpDownload: (server: ServerConfig, remotePath: string): Promise<void> =>
-    ipcRenderer.invoke('sftp:download', server, remotePath),
+  sftpDownload: (server: ServerConfig, remotePaths: string[]): Promise<{ saved: number; skipped: number }> =>
+    ipcRenderer.invoke('sftp:download', server, remotePaths),
   sftpUpload: (server: ServerConfig, remotePath: string): Promise<void> =>
     ipcRenderer.invoke('sftp:upload', server, remotePath),
   sftpMkdir: (server: ServerConfig, remotePath: string): Promise<void> =>
