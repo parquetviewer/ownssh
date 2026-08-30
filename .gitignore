@@ -1,6 +1,24 @@
+# Dependencies
 node_modules/
+
+# Build output
 dist/
 release/
+*.tsbuildinfo
+
+# Local tooling / editors
+.claude/
+.vscode/
+.idea/
+*.swp
+
+# Environment and logs
+.env
+.env.*
 *.log
+npm-debug.log*
+
+# OS junk
 .DS_Store
 Thumbs.db
+desktop.ini

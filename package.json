@@ -1,7 +1,7 @@
 {
   "name": "ownssh",
   "version": "1.0.0",
-  "description": "Cross-platform SSH/SFTP client",
+  "description": "Cross-platform SSH/SFTP client with tabbed splits and an end-to-end encrypted, self-hosted server vault",
   "main": "dist/main/main/index.js",
   "scripts": {
     "dev": "concurrently --kill-others --kill-others-on-fail \"npm run dev:renderer\" \"npm run dev:electron\"",
@@ -13,9 +13,25 @@
     "build:main": "tsc -p tsconfig.main.json",
     "dist": "npm run build && electron-builder"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
+  "keywords": [
+    "ssh",
+    "sftp",
+    "ssh-client",
+    "terminal",
+    "electron",
+    "xterm",
+    "file-manager"
+  ],
+  "author": "numberqq",
+  "license": "MIT",
+  "homepage": "https://github.com/numberqq/ownssh#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/numberqq/ownssh.git"
+  },
+  "bugs": {
+    "url": "https://github.com/numberqq/ownssh/issues"
+  },
   "build": {
     "appId": "com.ownssh.app",
     "productName": "OwnSSH",
