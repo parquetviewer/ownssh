@@ -8,7 +8,7 @@
 
 Terminals und Dateipanels in Tabs und teilbaren Layouts — dazu eine Ende-zu-Ende-verschlüsselte
 Serverliste, die über einen Server, den Sie ohnehin besitzen, zwischen Ihren Rechnern synchronisiert.
-Kein Konto, keine Cloud, kein Vermittler.
+Kein Abo, keine Cloud, kein Vermittler.
 
 [![Lizenz](https://img.shields.io/badge/License-MIT-9ece6a?style=flat-square)](LICENSE)
 ![Plattformen](https://img.shields.io/badge/Windows%20%C2%B7%20macOS-16171f?style=flat-square)
@@ -26,14 +26,24 @@ Kein Konto, keine Cloud, kein Vermittler.
 
 ## Warum
 
-Die meisten SSH-Clients verlangen, dass Sie Ihre Serverliste — Passwörter inklusive — der Cloud eines
-Fremden anvertrauen, damit sie Ihnen zwischen Rechnern folgen kann. OwnSSH erledigt dieselbe Aufgabe
-ohne Vermittler: Die Liste wird auf Ihrem Gerät verschlüsselt und reist als undurchsichtiger Blob über
-**einen Server, der Ihnen bereits gehört**, zwischen Ihren Geräten. Der Host, auf dem dieser Blob
-liegt, kann ihn nicht lesen — und könnte ihn auch nicht fälschen, wenn er es versuchte.
+Dieses Projekt ist aus dem Ärger über [Termius](https://termius.com) entstanden. Ein durchaus fähiger
+Client — aber genau die eine Funktion, die in dem Moment wichtig wird, in dem ein zweiter Rechner
+dazukommt, nämlich dass die Serverliste einem folgt, steckt hinter einem Abo. Und folgen tut sie einem
+durch die Cloud eines Fremden.
+
+Für Software zu bezahlen ist völlig in Ordnung. Dafür zu bezahlen, dass man einem Unternehmen seine
+Hostliste, seine Benutzernamen und seine Passwörter überlässt, ist ein schlechteres Geschäft, als es
+aussieht.
+
+OwnSSH erledigt dieselbe Aufgabe ohne beides. Die Liste wird auf Ihrem Gerät verschlüsselt und reist
+als undurchsichtiger Blob zwischen Ihren Geräten — über **einen Server, der Ihnen bereits gehört**,
+einen aus Ihrer eigenen Liste, über die SFTP-Verbindung, die Sie ohnehin schon haben. Der Host, auf dem
+dieser Blob liegt, kann ihn nicht lesen und könnte ihn auch nicht fälschen, wenn er es versuchte. Es
+gibt kein Konto anzulegen, nichts zu verlängern und keinen Dritten auf dem Weg.
 
 Alles Übrige ist der Teil, den man täglich benutzt: ein Terminal, das nicht abreißt, wenn man es durch
-das Layout schiebt, und ein SFTP-Panel einen Tastendruck daneben.
+das Layout schiebt, ein SFTP-Panel einen Tastendruck daneben und ein Panel mit einem Ordner dieses
+Rechners, in das sich all das ablegen lässt.
 
 ---
 
@@ -56,14 +66,62 @@ das Layout schiebt, und ein SFTP-Panel einen Tastendruck daneben.
 - Ein Dateimanager-Tab als Gegenstück zu jedem Terminal.
 - **Mehrfachauswahl**, die sich erwartungsgemäß verhält: Klick, `Strg`/`Cmd`+Klick und `Umschalt`+Klick
   für einen Bereich.
-- **Dateien herausziehen** und irgendwo im Betriebssystem ablegen — die ganze Auswahl, nicht nur die
-  Datei unter dem Mauszeiger.
-- **Hochladen per Drag & Drop**, Ordner eingeschlossen. Rekursive Uploads nennen die aktuelle Datei und
-  die verbleibenden Bytes, und `__pycache__` landet nie auf einem Server.
+- **Ordner werden ebenfalls heruntergeladen**, rekursiv. Der Baum wird zuerst vollständig durchlaufen,
+  damit der Fortschrittsbalken etwas aussagt; die Zeile nennt die Datei, die gerade läuft, und die noch
+  ausstehenden Bytes.
+- **Hochladen per Drag & Drop**, Ordner eingeschlossen. Rekursive Uploads berichten genauso.
+- **`__pycache__` reist in keine der beiden Richtungen** — weder auf einen Server noch von einem
+  herunter, in keiner Tiefe einer Übertragung. Es ist neu erzeugbarer Abfall, und wo immer es landet,
+  ist es Bytecode für einen anderen Interpreter als den am Ziel.
 - **Eine entfernte Datei lokal öffnen**, im Editor Ihrer Wahl bearbeiten — OwnSSH bemerkt das Speichern
   und bietet an, sie zurückzuschreiben. Atomar: Auf dem Server liegt nie eine halb geschriebene Datei.
 - Umbenennen, Ordner anlegen und rekursives Löschen hinter einer Rückfrage. Symlinks werden nicht aufgelöst.
 - Beim Herunterladen einer Auswahl wird **einmal** nach dem Zielordner gefragt, nicht je Datei.
+
+### Nichts wird geholt, bevor Sie es ablegen
+
+Etwas aus einem SFTP-Panel herauszuziehen überträgt zunächst gar nichts. Der Drag trägt nur eine
+Beschreibung dessen, was Sie aufgenommen haben — legen Sie ihn auf einem **lokalen Ordner-Panel** ab,
+und *dann* beginnt der Download, direkt in diesen Ordner, mit Fortschritt und Konfliktabfrage. Lassen
+Sie ihn anderswo los, ist kein einziges Byte geflossen.
+
+Beim Desktop oder einem Dateimanager funktioniert die Trägheit etwas anders: Das Betriebssystem nimmt
+nur Dateien an, die bereits auf der Platte liegen, und verrät einer Anwendung nie, wo ein Drop gelandet
+ist. Also stellt OwnSSH die Frage von der anderen Seite — *welchen Ordner zeigt das Fenster, über dem
+Sie losgelassen haben?* — und lädt direkt dorthin herunter. Eine einzige Geste, und die
+Übertragungszeile nennt das Ziel.
+
+Nur wenn sich das Ziel nicht bestimmen lässt — ein Browser, ein Editor, alles, was kein Ordnerfenster
+ist — legt es die Kopien im Hintergrund bereit, damit ein zweiter Drag sie hinausträgt. Ein Drag, den
+Sie *innerhalb* von OwnSSH loslassen, holt überhaupt nichts.
+
+> Das Bestimmen des Ordners gibt es vorerst nur unter Windows, und bestimmt wird der **aktuelle**
+> Ordner des Fensters: Wer auf das Symbol eines Unterordners darin ablegt, bekommt die Dateien in den
+> Ordner, den er gesehen hat, nicht in diesen Unterordner. Wohin sie gegangen sind, steht immer in der
+> Übertragungszeile.
+
+### Lokale Ordner
+
+- **Jeder Ordner dieses Rechners lässt sich in einem eigenen Panel öffnen** — über das Ordnersymbol in
+  der Seitenleiste oder das Kontextmenü eines Tabs, für einen Split rechts neben dem Server, an dem Sie
+  gerade arbeiten.
+- Dieselbe Liste, Sortierung, Mehrfachauswahl, dasselbe Umbenennen, Löschen und Ordneranlegen wie auf
+  der entfernten Seite; unter Windows steht neben dem Pfadfeld eine Laufwerksauswahl.
+- Ziehen Sie Dateien **heraus** auf den Desktop oder in den Explorer — sie liegen schon auf der Platte,
+  also ohne jede Wartezeit.
+- Legen Sie Dateien aus dem System **hinein**, um sie dorthin zu kopieren.
+- Und genau dieses Panel ist es, das den trägen Drag von oben überhaupt möglich macht.
+
+### Wenn schon etwas da ist
+
+Jede Übertragung, die etwas überschreiben könnte, fragt einmal für den gesamten Satz, bevor sich etwas bewegt:
+
+| | |
+|---|---|
+| **Beide behalten** | Die ankommende Kopie wird zu `report (2).txt`; ein Ordner behält seinen ganzen Namen — aus `my.backup` wird `my.backup (2)`, nicht `my (2).backup` |
+| **Ersetzen** | Überschreiben, was da ist |
+| **Diese überspringen** | Nur übertragen, was mit nichts kollidiert |
+| **Abbrechen** | Es bewegt sich nichts |
 
 ### Panels und Tabs
 
@@ -187,7 +245,7 @@ das ist für ein Projekt dieser Größe eine bewusste Entscheidung und kein übe
 | `Strg` + `Umschalt` + `C` | Auswahl im Terminal kopieren |
 | `Strg` + `Umschalt` + `V` | In das Terminal einfügen |
 | `Strg` + `C` | Wird als `SIGINT` an den entfernten Prozess durchgereicht |
-| Klick · `Strg`/`Cmd` + Klick · `Umschalt` + Klick | Einzeln wählen · zur Auswahl hinzufügen · Bereich wählen (SFTP) |
+| Klick · `Strg`/`Cmd` + Klick · `Umschalt` + Klick | Einzeln wählen · zur Auswahl hinzufügen · Bereich wählen (Dateipanels) |
 
 Der Bereich `Strg`+`Umschalt`+`*` wurde bewusst gewählt: Ein Terminal kann ihn nicht getrennt von
 `Strg`+`*` ausdrücken, das Abfangen nimmt der entfernten Shell also nichts weg.
@@ -217,6 +275,10 @@ src/
     ssh-pool.ts            gepoolte SFTP-Verbindungen (withSftp)
     ssh-manager.ts         Shell-Sitzungen der Terminals + SFTP-Operationen über den Pool
     file-watcher.ts        entfernte Datei öffnen → beobachten → zurückschreiben
+    sftp-transfer.ts       rekursive Downloads: erst den Baum gehen, dann holen
+    drag-stage.ts          Kopien für einen Drag, der das Fenster verlässt
+    drop-target.ts         auf welchem Ordner ein Drop außerhalb gelandet ist
+    local-fs.ts            die lokale Hälfte eines Dateipanels
     vault-crypto.ts        das Format des verschlüsselten Containers (reines Node, kein Electron)
     vault.ts               Hauptschlüssel, Geräteidentität, Migration, fremden Schlüssel übernehmen
     pairing.ts             Format des Kopplungscodes (reines Node)
@@ -228,7 +290,9 @@ src/
     App.tsx                Serverliste, Panel-Store, Warteschlange der Host-Key-Dialoge
     store/usePaneStore.ts  Baum aus Panels und Tabs (ein schlichter Hook, keine State-Bibliothek)
     tab-surfaces.ts        dauerhafte DOM-Container, die den Neuaufbau des Baums überdauern
-    components/            PaneLayout, TabBar, Terminal, SftpView, Sidebar,
+    fs-backend.ts          ein Dateipanel über zwei Dateisystemen — fern und lokal
+    drag-session.ts        der laufende Drag, den dataTransfer nicht tragen kann
+    components/            PaneLayout, TabBar, Terminal, FilePane, Sidebar,
                            ServerForm, ServerIcon, HostKeyPrompt, SyncSettings
     styles.css             Design-Tokens + Komponentenklassen
   shared/types.ts          ServerConfig, SftpEntry, HostKeyRequest, SyncStatus, …

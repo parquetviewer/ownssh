@@ -1,14 +1,22 @@
 import { useState, useCallback } from 'react'
 import { ServerConfig } from '../../shared/types'
 
-export type TabType = 'terminal' | 'sftp'
+export type TabType = 'terminal' | 'sftp' | 'local'
 
 export interface Tab {
   id: string
+  /** Empty on a local tab — that pane belongs to this machine, not a server. */
   serverId: string
   type: TabType
   sessionId?: string
+  /** Where a local tab starts. */
+  localPath?: string
 }
+
+/** What to open, before it has an id. */
+export type TabSpec =
+  | { type: 'terminal' | 'sftp'; server: ServerConfig }
+  | { type: 'local'; localPath?: string }
 
 export interface LeafPane {
   type: 'leaf'
@@ -33,6 +41,18 @@ const uid = () => `p${++_id}`
 
 function makeLeaf(): LeafPane {
   return { type: 'leaf', id: uid(), tabs: [], activeTabId: null }
+}
+
+function makeTab(spec: TabSpec): Tab {
+  if (spec.type === 'local') {
+    return { id: uid(), serverId: '', type: 'local', localPath: spec.localPath }
+  }
+  return {
+    id: uid(),
+    serverId: spec.server.id,
+    type: spec.type,
+    sessionId: spec.type === 'terminal' ? `ssh-${Date.now()}` : undefined,
+  }
 }
 
 // --- tree helpers ---
@@ -92,13 +112,8 @@ export function usePaneStore() {
   }, [])
 
   // Split and immediately open a tab in the new pane (atomic — no flash)
-  const splitAndOpenTab = useCallback((paneId: string, direction: 'h' | 'v', server: ServerConfig, type: TabType) => {
-    const tab: Tab = {
-      id: uid(),
-      serverId: server.id,
-      type,
-      sessionId: type === 'terminal' ? `ssh-${Date.now()}` : undefined,
-    }
+  const splitAndOpenTab = useCallback((paneId: string, direction: 'h' | 'v', spec: TabSpec) => {
+    const tab = makeTab(spec)
     const newLeaf: LeafPane = { type: 'leaf', id: uid(), tabs: [tab], activeTabId: tab.id }
     setRoot(prev => mapTree(prev, node => {
       if (node.type !== 'leaf' || node.id !== paneId) return node
@@ -126,13 +141,8 @@ export function usePaneStore() {
     }))
   }, [])
 
-  const openTab = useCallback((paneId: string, server: ServerConfig, type: TabType) => {
-    const tab: Tab = {
-      id: uid(),
-      serverId: server.id,
-      type,
-      sessionId: type === 'terminal' ? `ssh-${Date.now()}` : undefined,
-    }
+  const openTab = useCallback((paneId: string, spec: TabSpec) => {
+    const tab = makeTab(spec)
     setRoot(prev => mapTree(prev, n => {
       if (n.type !== 'leaf' || n.id !== paneId) return n
       return { ...n, tabs: [...n.tabs, tab], activeTabId: tab.id }

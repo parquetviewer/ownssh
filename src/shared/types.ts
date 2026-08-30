@@ -1,9 +1,10 @@
 /**
- * Directory names that never travel to a server, at any depth of an upload.
- * Regenerated build junk: it costs transfer time, and on the far side it is
- * worse than useless — stale bytecode compiled for another interpreter.
+ * Directory names that never travel in either direction, at any depth of a
+ * transfer. Regenerated build junk: it costs time on the wire, and wherever it
+ * lands it is worse than useless — stale bytecode compiled for an interpreter
+ * that is not the one at the destination.
  */
-export const NEVER_UPLOADED_DIRS: ReadonlySet<string> = new Set(['__pycache__'])
+export const NEVER_TRANSFERRED_DIRS: ReadonlySet<string> = new Set(['__pycache__'])
 
 export interface ServerConfig {
   id: string
@@ -93,4 +94,26 @@ export interface KnownHostEntry {
   id: string
   fingerprint: string
   addedAt: number
+}
+
+/** An entry a transfer acts on. `isDirectory` comes from the listing, so the
+ *  main process does not have to stat it again just to pick a dialog. */
+export interface TransferTarget {
+  path: string
+  isDirectory: boolean
+}
+
+/** What to do about a name that is already at the destination. */
+export type ConflictPolicy = 'replace' | 'keep-both' | 'skip'
+
+export interface TransferResult {
+  saved: number
+  skipped: number
+}
+
+/** A drag target carries what the listing showed, so whether a staged copy is
+ *  still current can be answered without asking the server. */
+export interface DragTarget extends TransferTarget {
+  size: number
+  mtime: number
 }

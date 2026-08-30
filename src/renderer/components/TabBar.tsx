@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { Tab } from '../store/usePaneStore'
+import { Tab, TabType } from '../store/usePaneStore'
 import { ServerConfig } from '../../shared/types'
 
 type TabKind = 'terminal' | 'sftp'
@@ -7,9 +7,17 @@ type TabKind = 'terminal' | 'sftp'
 interface TabContextMenu {
   tabId: string
   serverId: string
-  type: TabKind
+  type: TabType
   x: number
   y: number
+}
+
+const KIND_LABEL: Record<TabType, string> = { terminal: 'SSH', sftp: 'SFTP', local: 'LOCAL' }
+
+/** The folder a local tab sits in, or a plain name before one is chosen. */
+function localLabel(tab: Tab): string {
+  const parts = (tab.localPath ?? '').split('/').filter(Boolean)
+  return parts[parts.length - 1] ?? 'This PC'
 }
 
 interface Props {
@@ -25,11 +33,13 @@ interface Props {
   onClosePane: () => void
   /** Opens the other view (SSH ↔ SFTP) for the same server. */
   onOpenCompanion: (serverId: string, type: TabKind, split: 'here' | 'h' | 'v') => void
+  /** Opens a folder from this machine, here or in a fresh split. */
+  onOpenLocal: (split?: 'h' | 'v') => void
 }
 
 export default function TabBar({
   paneId, tabs, activeTabId, servers, isActivePane,
-  onSetActive, onClose, onSplitH, onSplitV, onClosePane, onOpenCompanion,
+  onSetActive, onClose, onSplitH, onSplitV, onClosePane, onOpenCompanion, onOpenLocal,
 }: Props) {
   const [ctxMenu, setCtxMenu] = useState<TabContextMenu | null>(null)
 
@@ -46,7 +56,11 @@ export default function TabBar({
               <div
                 key={tab.id}
                 className={`tab${isActive ? ' active' : ''}`}
-                style={{ '--tab-color': server?.color ?? 'var(--accent)' } as React.CSSProperties}
+                style={{
+                  '--tab-color': tab.type === 'local'
+                    ? 'var(--text-mid)'
+                    : server?.color ?? 'var(--accent)',
+                } as React.CSSProperties}
                 draggable
                 onDragStart={e => {
                   e.dataTransfer.setData('tab-id', tab.id)
@@ -60,8 +74,10 @@ export default function TabBar({
                 }}
               >
                 <span className="tab-dot" />
-                <span className="tab-label">{server?.name ?? '?'}</span>
-                <span className="tab-kind">{tab.type === 'terminal' ? 'SSH' : 'SFTP'}</span>
+                <span className="tab-label">
+                  {tab.type === 'local' ? localLabel(tab) : server?.name ?? '?'}
+                </span>
+                <span className="tab-kind">{KIND_LABEL[tab.type]}</span>
                 <button
                   className="tab-close"
                   title="Close tab"
@@ -83,10 +99,23 @@ export default function TabBar({
         <>
           <div style={{ position: 'fixed', inset: 0, zIndex: 999 }} onClick={closeCtx} onContextMenu={e => { e.preventDefault(); closeCtx() }} />
           <div className="ctx-menu" style={{ position: 'fixed', left: ctxMenu.x, top: ctxMenu.y, zIndex: 1000, minWidth: 210 }}>
-            <CompanionItems
-              companion={ctxMenu.type === 'terminal' ? 'sftp' : 'terminal'}
-              onOpen={split => { onOpenCompanion(ctxMenu.serverId, ctxMenu.type === 'terminal' ? 'sftp' : 'terminal', split); closeCtx() }}
+            {ctxMenu.type !== 'local' && (
+              <CompanionItems
+                companion={ctxMenu.type === 'terminal' ? 'sftp' : 'terminal'}
+                onOpen={split => { onOpenCompanion(ctxMenu.serverId, ctxMenu.type === 'terminal' ? 'sftp' : 'terminal', split); closeCtx() }}
+              />
+            )}
+            <CtxItem
+              icon="💻"
+              label="Open a local folder (this pane)"
+              onClick={() => { onOpenLocal(); closeCtx() }}
             />
+            <CtxItem
+              icon={<SplitHIcon />}
+              label="Open a local folder → split right"
+              onClick={() => { onOpenLocal('h'); closeCtx() }}
+            />
+            <div style={{ margin: '4px 8px', borderTop: '1px solid var(--border)' }} />
             <CtxItem
               icon="×"
               label="Close tab"

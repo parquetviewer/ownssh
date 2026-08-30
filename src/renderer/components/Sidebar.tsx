@@ -1,6 +1,5 @@
 import React, { useState, useMemo, useEffect } from 'react'
 import { ServerConfig } from '../../shared/types'
-import { TabType } from '../store/usePaneStore'
 import ServerForm from './ServerForm'
 import SyncSettings from './SyncSettings'
 import ServerIcon from './ServerIcon'
@@ -8,7 +7,9 @@ import ServerIcon from './ServerIcon'
 interface Props {
   servers: ServerConfig[]
   activeServerId?: string
-  onOpenTab: (server: ServerConfig, type: TabType) => void
+  onOpenTab: (server: ServerConfig, type: 'terminal' | 'sftp') => void
+  /** Opens a folder from this machine in the active pane. */
+  onOpenLocal: () => void
   onSaveServer: (s: ServerConfig) => void
   onDeleteServer: (id: string) => void
   /** Re-reads the list after the vault changed underneath us (key adoption). */
@@ -45,7 +46,7 @@ function smartFilter(servers: ServerConfig[], query: string): ServerConfig[] {
   )
 }
 
-export default function Sidebar({ servers, activeServerId, onOpenTab, onSaveServer, onDeleteServer, onReloadServers }: Props) {
+export default function Sidebar({ servers, activeServerId, onOpenTab, onSaveServer, onDeleteServer, onReloadServers, onOpenLocal }: Props) {
   const [formOpen, setFormOpen] = useState(false)
   const [syncOpen, setSyncOpen] = useState(false)
   const [width, setWidth] = useState(() => Number(localStorage.getItem('sidebar-width')) || 232)
@@ -111,6 +112,12 @@ export default function Sidebar({ servers, activeServerId, onOpenTab, onSaveServ
             <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
               <path d="M2.5 8a5.5 5.5 0 0 1 9.2-4.1M13.5 8a5.5 5.5 0 0 1-9.2 4.1" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"/>
               <path d="M11.5 1.4v2.6H8.9M4.5 14.6V12h2.6" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"/>
+            </svg>
+          </button>
+          <button className="btn-icon" title="Open a local folder" onClick={onOpenLocal}>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+              <path d="M1.6 4.2a1 1 0 0 1 1-1h3.1l1.4 1.6h5.3a1 1 0 0 1 1 1v6.4a1 1 0 0 1-1 1H2.6a1 1 0 0 1-1-1V4.2Z"
+                stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round"/>
             </svg>
           </button>
           <button className="btn-icon" title="Add server" onClick={() => setFormOpen(true)}>

@@ -1,38 +1,51 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { createPortal } from 'react-dom'
-import { ServerConfig, SftpEntry, NEVER_UPLOADED_DIRS } from '../../shared/types'
+import {
+  ServerConfig, SftpEntry, DragTarget, TransferTarget, ConflictPolicy,
+  NEVER_TRANSFERRED_DIRS,
+} from '../../shared/types'
+import { FsBackend, remoteBackend, localBackend } from '../fs-backend'
+import {
+  REMOTE_DRAG_TYPE, RemoteDrag, beginRemoteDrag, endRemoteDrag,
+  markHandledInApp, currentRemoteDrag,
+} from '../drag-session'
 
 interface Props {
-  server: ServerConfig
+  /** A remote pane. Exactly one of these two is given. */
+  server?: ServerConfig
+  /** A local pane, starting here or at the home directory. */
+  localPath?: string
 }
 
-interface UploadItem {
+interface TransferItem {
   id: string
-  localPath: string
-  filename: string
-  remotePath: string
+  direction: 'up' | 'down'
+  /** One file name, or "3 items" for a set. */
+  label: string
+  /** Where it is headed, or what stage it is at. */
+  detail?: string
   pct: number
-  status: 'pending' | 'uploading' | 'done' | 'skipped' | 'error'
+  status: 'running' | 'done' | 'skipped' | 'error'
   error?: string
-  /** Bytes sent so far and the total the upload was measured at. */
+  /** Bytes moved so far and the total the transfer was measured at. */
   transferred?: number
   total?: number
-  /** File inside the uploaded folder that is going over right now. */
+  /** File inside the folder that is moving right now. */
   currentFile?: string
 }
 
-type BulkConflictChoice = 'replace-all' | 'skip-all' | 'cancel'
+type ConflictChoice = ConflictPolicy | 'cancel'
+
+interface ConflictPrompt {
+  conflicting: string[]
+  total: number
+  resolve: (choice: ConflictChoice) => void
+}
 
 type SortColumn = 'name' | 'size' | 'mtime'
 interface SortState {
   column: SortColumn
   dir: 'asc' | 'desc'
-}
-
-interface BulkConflictPrompt {
-  conflicting: string[]
-  total: number
-  resolve: (c: BulkConflictChoice) => void
 }
 
 function formatSize(bytes: number): string {
@@ -46,9 +59,24 @@ function formatDate(ts: number): string {
   return new Date(ts * 1000).toLocaleString()
 }
 
-export default function SftpView({ server }: Props) {
+const baseName = (p: string): string => p.split('/').filter(Boolean).pop() ?? p
+
+const newId = (prefix: string) => `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`
+
+/** Identifies a set of drag targets together with the state the listing showed. */
+const dragKey = (targets: DragTarget[]): string =>
+  targets.map(t => `${t.path}:${t.size}:${t.mtime}`).join('|')
+
+export default function FilePane({ server, localPath }: Props) {
+  // Rebuilt every render so an edited server config takes effect at once; the
+  // ref is what async callbacks read, and `backendId` is what effects key on.
+  const backend: FsBackend = server ? remoteBackend(server) : localBackend(localPath)
+  const backendId = backend.id
+  const backendRef = useRef(backend)
+  backendRef.current = backend
+
   const [currentPath, setCurrentPath] = useState<string | null>(null)
-  const [pathInput, setPathInput] = useState('~')
+  const [pathInput, setPathInput] = useState('')
   const [entries, setEntries] = useState<SftpEntry[]>([])
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [loading, setLoading] = useState(true)
@@ -60,106 +88,171 @@ export default function SftpView({ server }: Props) {
   const [dragOver, setDragOver] = useState(false)
   const [renamingFile, setRenamingFile] = useState<string | null>(null)
   const [renameValue, setRenameValue] = useState('')
-  const [uploads, setUploads] = useState<UploadItem[]>([])
-  const [bulkConflict, setBulkConflict] = useState<BulkConflictPrompt | null>(null)
+  const [transfers, setTransfers] = useState<TransferItem[]>([])
+  const [conflict, setConflict] = useState<ConflictPrompt | null>(null)
   const [listCtxMenu, setListCtxMenu] = useState<{ x: number; y: number } | null>(null)
   const [entryCtxMenu, setEntryCtxMenu] = useState<{ x: number; y: number; filename: string } | null>(null)
   const [pendingDelete, setPendingDelete] = useState<string[] | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [sort, setSort] = useState<SortState>({ column: 'name', dir: 'asc' })
-  // `label` is one file name, or "3 files" when a selection is being dragged
-  const [dragPrep, setDragPrep] = useState<{ label: string; ready: boolean } | null>(null)
+  const [roots, setRoots] = useState<string[]>([])
 
-  // Track current path in a ref so async callbacks see latest value without re-creating
+  // Track current path in a ref so async callbacks see the latest value
   const currentPathRef = useRef<string | null>(null)
   useEffect(() => { currentPathRef.current = currentPath }, [currentPath])
 
   // The entry a shift-range is measured from — see selectEntry
   const anchorRef = useRef<string | null>(null)
-
   const dropRef = useRef<HTMLDivElement>(null)
 
-  useEffect(() => {
-    let cancelled = false
-    const start = server.initialPath?.trim()
-    if (start) {
-      loadDir(start)
-      return
-    }
-    window.api.sftpHomeDir(server)
-      .then(home => { if (!cancelled) loadDir(home) })
-      .catch(() => { if (!cancelled) loadDir('/') })
-    return () => { cancelled = true }
-  }, [server.id]) // eslint-disable-line react-hooks/exhaustive-deps
+  // Identifies this pane to a drag, so dropping onto the pane it came from does
+  // nothing instead of downloading a folder onto itself.
+  const paneId = useRef(newId('pane'))
 
-  useEffect(() => window.api.onUploadProgress((uploadId, pct, transferred, total, file) => {
-    setUploads(prev => prev.map(u => u.id === uploadId
-      ? { ...u, pct, transferred, total, currentFile: file || undefined, status: 'uploading' }
-      : u))
-  }), [])
+  // Sets already staged for a drop outside the app, keyed by dragKey — the
+  // second drag of the same files starts instantly instead of fetching again.
+  const stagedRef = useRef<Map<string, string[]>>(new Map())
 
-  useEffect(() => window.api.onFileChanged((localPath, remotePath, srv) => {
-    if (srv.id !== server.id) return
-    setNotifications(prev => {
-      if (prev.find(n => n.localPath === localPath)) return prev
-      return [...prev, { id: `n-${Date.now()}`, localPath, remotePath, server: srv, filename: remotePath.split('/').pop() ?? remotePath }]
-    })
-  }), [server.id])
+  const showError = (e: unknown) => setError(e instanceof Error ? e.message : String(e))
+
+  // ---- Listing ----
 
   const loadDir = useCallback(async (p: string) => {
     setLoading(true)
     setError('')
     try {
-      const list = await window.api.sftpList(server, p)
+      const list = await backendRef.current.list(p)
       setEntries(list)
       setCurrentPath(p)
       setPathInput(p)
       setSelected(new Set())
       anchorRef.current = null
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : String(e))
+      showError(e)
     } finally {
       setLoading(false)
     }
-  }, [server])
+  }, [])
 
   const refreshIfStillHere = useCallback((targetPath: string) => {
-    // Only refresh the listing if user hasn't navigated away
     if (currentPathRef.current === targetPath) loadDir(targetPath)
   }, [loadDir])
 
+  useEffect(() => {
+    let cancelled = false
+    const start = server?.initialPath?.trim()
+    if (start) {
+      loadDir(start)
+      return
+    }
+    backendRef.current.homeDir()
+      .then(home => { if (!cancelled) loadDir(home) })
+      .catch(() => { if (!cancelled) loadDir('/') })
+    return () => { cancelled = true }
+  }, [backendId]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Drive letters only mean something on a local pane, and only on Windows
+  useEffect(() => {
+    if (backend.kind !== 'local') return
+    window.api.localRoots().then(setRoots).catch(() => setRoots([]))
+  }, [backend.kind])
+
+  // ---- Transfer progress ----
+
+  const patchTransfer = useCallback((id: string, patch: Partial<TransferItem>) => {
+    setTransfers(prev => prev.map(t => (t.id === id ? { ...t, ...patch } : t)))
+  }, [])
+
+  const onProgress = useCallback((id: string, pct: number, transferred: number, total: number, file: string) => {
+    setTransfers(prev => {
+      // Every pane hears every transfer; returning the same array leaves the
+      // ones that are not ours untouched instead of re-rendering on each tick.
+      if (!prev.some(t => t.id === id)) return prev
+      return prev.map(t => (t.id === id
+        ? { ...t, pct, transferred, total, currentFile: file || undefined, status: 'running' as const }
+        : t))
+    })
+  }, [])
+
+  useEffect(() => window.api.onTransferProgress(onProgress), [onProgress])
+  useEffect(() => window.api.onUploadProgress(onProgress), [onProgress])
+
+  /** Clears finished rows a few seconds after they stop moving. */
+  const sweepTransfers = () => {
+    setTimeout(() => {
+      setTransfers(prev => prev.filter(t => t.status === 'error' || t.status === 'running'))
+    }, 4000)
+  }
+
+  const startTransfer = (direction: 'up' | 'down', label: string, detail?: string): string => {
+    const id = newId('tx')
+    setTransfers(prev => [...prev, { id, direction, label, detail, pct: 0, status: 'running' }])
+    return id
+  }
+
+  useEffect(() => window.api.onFileChanged((changedLocal, remotePath, srv) => {
+    if (!server || srv.id !== server.id) return
+    setNotifications(prev => {
+      if (prev.find(n => n.localPath === changedLocal)) return prev
+      return [...prev, { id: newId('n'), localPath: changedLocal, remotePath, server: srv, filename: baseName(remotePath) }]
+    })
+  }), [server?.id]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ---- Navigation ----
+
   const goUp = () => {
-    if (!currentPath || currentPath === '/') return
-    const parts = currentPath.split('/').filter(Boolean)
-    parts.pop()
-    loadDir(parts.length === 0 ? '/' : '/' + parts.join('/'))
+    if (!currentPath) return
+    const up = backend.parent(currentPath)
+    if (up) loadDir(up)
   }
 
   const handleDoubleClick = async (entry: SftpEntry) => {
+    if (!currentPath) return
+    const full = backend.join(currentPath, entry.filename)
     if (entry.isDirectory) {
-      const newPath = currentPath === '/' ? `/${entry.filename}` : `${currentPath}/${entry.filename}`
-      loadDir(newPath)
+      loadDir(full)
       return
     }
-    const fullPath = `${currentPath === '/' ? '' : currentPath}/${entry.filename}`
-    try { await window.api.fileOpen(server, fullPath) }
-    catch (e: unknown) { setError(e instanceof Error ? e.message : String(e)) }
+    try { await backend.open(full) } catch (e: unknown) { showError(e) }
+  }
+
+  // ---- Toolbar actions ----
+
+  /** Everything selected, folders included — a folder is fetched recursively. */
+  const selectedTargets = (): TransferTarget[] => {
+    if (!currentPath) return []
+    return sortedEntries
+      .filter(en => selected.has(en.filename))
+      .map(en => ({ path: backend.join(currentPath, en.filename), isDirectory: en.isDirectory }))
   }
 
   const handleDownload = async () => {
-    const base = currentPath === '/' ? '' : currentPath
-    // Handed over in one call: the main process asks for a destination once for
-    // the whole set instead of once per file. Folders are not downloadable.
-    const paths = entries
-      .filter(e => !e.isDirectory && selected.has(e.filename))
-      .map(e => `${base}/${e.filename}`)
-    if (paths.length === 0) return
-    try { await window.api.sftpDownload(server, paths) }
-    catch (err: unknown) { setError(err instanceof Error ? err.message : String(err)) }
+    if (!server) return
+    const targets = selectedTargets()
+    if (targets.length === 0) return
+
+    const label = targets.length === 1 ? baseName(targets[0].path) : `${targets.length} items`
+    const id = startTransfer('down', label)
+    try {
+      const result = await window.api.sftpDownload(server, targets, id)
+      // Nothing saved and nothing skipped means the dialog was dismissed
+      if (result.saved === 0 && result.skipped === 0) {
+        setTransfers(prev => prev.filter(t => t.id !== id))
+        return
+      }
+      patchTransfer(id, {
+        pct: 100,
+        status: result.saved === 0 ? 'skipped' : 'done',
+        detail: result.skipped > 0 ? `${result.skipped} skipped` : undefined,
+      })
+      sweepTransfers()
+    } catch (err: unknown) {
+      patchTransfer(id, { status: 'error', error: err instanceof Error ? err.message : String(err) })
+    }
   }
 
   const handleUpload = async () => {
-    if (!currentPath) return
+    if (!currentPath || !server) return
     const snap = currentPath
     await window.api.sftpUpload(server, currentPath)
     refreshIfStillHere(snap)
@@ -176,13 +269,12 @@ export default function SftpView({ server }: Props) {
     if (!names || !currentPath) return
 
     const snap = currentPath
-    const base = snap === '/' ? '' : snap
     setDeleting(true)
     const failed: string[] = []
 
     for (const name of names) {
       try {
-        await window.api.sftpDelete(server, `${base}/${name}`)
+        await backend.remove(backend.join(snap, name))
       } catch (e: unknown) {
         failed.push(`${name}: ${e instanceof Error ? e.message : String(e)}`)
       }
@@ -198,160 +290,306 @@ export default function SftpView({ server }: Props) {
     e.preventDefault()
     if (!newDirName.trim() || !currentPath) return
     const snap = currentPath
-    await window.api.sftpMkdir(server, `${snap === '/' ? '' : snap}/${newDirName.trim()}`)
-    setNewDirName('')
-    setShowNewDir(false)
-    refreshIfStillHere(snap)
+    try {
+      await backend.mkdir(backend.join(snap, newDirName.trim()))
+      setNewDirName('')
+      setShowNewDir(false)
+      refreshIfStillHere(snap)
+    } catch (e: unknown) { showError(e) }
   }
 
   const commitRename = async () => {
-    if (!renamingFile || !renameValue.trim() || renameValue === renamingFile || !currentPath) { setRenamingFile(null); return }
+    if (!renamingFile || !renameValue.trim() || renameValue === renamingFile || !currentPath) {
+      setRenamingFile(null)
+      return
+    }
     const snap = currentPath
-    const base = snap === '/' ? '' : snap
-    await window.api.sftpRename(server, `${base}/${renamingFile}`, `${base}/${renameValue.trim()}`)
+    try {
+      await backend.rename(backend.join(snap, renamingFile), backend.join(snap, renameValue.trim()))
+    } catch (e: unknown) { showError(e) }
     setRenamingFile(null)
     refreshIfStillHere(snap)
   }
 
-  // ---- Drag from SFTP → OS ----
-  // The OS drags files, not remote paths, so the file has to be fetched before
-  // the drag can start — and it can only start while the button is still held.
-  // Small files make it in time and the drag begins under the pointer. Bigger
-  // ones outlive the gesture: the copy is kept, so the same file dragged again
-  // starts at once, and the hint below says so.
-  const dragHeld = useRef(false)
+  // ---- Conflicts ----
 
-  useEffect(() => {
-    const release = () => { dragHeld.current = false }
-    window.addEventListener('mouseup', release)
-    return () => window.removeEventListener('mouseup', release)
-  }, [])
+  /**
+   * Asks once for the whole set, or returns 'replace' when nothing clashes.
+   * Only a local pane receives a drop it has to resolve this way — an upload
+   * checks the remote side itself, because it needs the per-file answers.
+   */
+  const resolveConflicts = async (dir: string, names: string[]): Promise<ConflictChoice> => {
+    const clashes = await window.api.localConflicts(dir, names)
+    if (clashes.length === 0) return 'replace'
+    const choice = await new Promise<ConflictChoice>(resolve =>
+      setConflict({ conflicting: clashes, total: names.length, resolve })
+    )
+    setConflict(null)
+    return choice
+  }
 
-  /** Files a drag or a download acts on: the selection, or the entry outside it. */
-  const targetFiles = (entry: SftpEntry): string[] => {
+  // ---- Drag out of this pane ----
+  //
+  // Nothing is fetched when the drag starts. A drop onto a local pane knows its
+  // own destination, so it downloads straight there — that is the lazy path,
+  // and it is the one that handles conflicts and shows progress.
+  //
+  // A drop outside the window has no destination to offer: the OS only accepts
+  // files that already exist and never says where the drop landed. So the
+  // question is asked the other way round — which folder is the window under
+  // the pointer showing? — and the answer is downloaded into directly. Only
+  // when nothing can be identified does it fall back to staging copies for a
+  // second drag.
+
+  const dragTargets = (entry: SftpEntry): DragTarget[] => {
+    if (!currentPath) return []
     // Pressing an entry does not select it — the click never lands once a drag
     // starts — so an entry outside the selection stands for itself, the way it
     // does in a file manager.
-    const names = selected.has(entry.filename)
-      ? entries.filter(en => !en.isDirectory && selected.has(en.filename)).map(en => en.filename)
-      : [entry.filename]
-    const base = currentPath === '/' ? '' : currentPath
-    return names.map(n => `${base}/${n}`)
+    const chosen = selected.has(entry.filename)
+      ? sortedEntries.filter(en => selected.has(en.filename))
+      : [entry]
+    return chosen.map(en => ({
+      path: backend.join(currentPath, en.filename),
+      isDirectory: en.isDirectory,
+      size: en.attrs.size,
+      mtime: en.attrs.mtime,
+    }))
   }
 
-  const handleDragStart = async (e: React.DragEvent, entry: SftpEntry) => {
-    if (entry.isDirectory) return
-    // The HTML5 drag carries nothing the OS can drop; the native one replaces it
-    e.preventDefault()
-    const paths = targetFiles(entry)
-    const label = paths.length > 1 ? `${paths.length} files` : entry.filename
-    dragHeld.current = true
-    setDragPrep({ label, ready: false })
-    try {
-      const localPaths = await window.api.sftpPrepareDrag(server, paths)
-      if (dragHeld.current) {
-        setDragPrep(null)
-        await window.api.sftpStartDrag(localPaths)
-      } else {
-        // Button already released — starting the drag now would drop the files
-        // wherever the pointer happens to sit.
-        setDragPrep({ label, ready: true })
-        setTimeout(() => setDragPrep(prev => prev?.ready ? null : prev), 6000)
-      }
-    } catch (err: unknown) {
-      setDragPrep(null)
-      setError(err instanceof Error ? err.message : String(err))
+  const handleDragStart = (e: React.DragEvent, entry: SftpEntry) => {
+    const targets = dragTargets(entry)
+    if (targets.length === 0) return
+
+    // A local pane already holds the bytes — the OS can have them right away.
+    if (backend.kind === 'local') {
+      e.preventDefault()
+      window.api.sftpStartDrag(targets.map(t => t.path)).catch(showError)
+      return
     }
+
+    const staged = stagedRef.current.get(dragKey(targets))
+    if (staged) {
+      e.preventDefault()
+      window.api.sftpStartDrag(staged).catch(showError)
+      return
+    }
+
+    // The drag carries a description of what was picked up, nothing more;
+    // whoever accepts it decides what actually has to be transferred.
+    e.dataTransfer.setData(REMOTE_DRAG_TYPE, String(targets.length))
+    e.dataTransfer.effectAllowed = 'copy'
+    beginRemoteDrag({ server: server!, originId: paneId.current, targets })
+  }
+
+  const dragLabel = (drag: RemoteDrag): string =>
+    drag.targets.length === 1 ? baseName(drag.targets[0].path) : `${drag.targets.length} items`
+
+  const handleDragEnd = (e: React.DragEvent) => {
+    const { drag, handledInApp } = endRemoteDrag()
+    if (!drag || handledInApp) return
+    // A drag let go or escaped inside the app ends on these coordinates and
+    // fetches nothing. Only one that left the window was aimed at something.
+    const outside = e.clientX <= 0 || e.clientY <= 0
+      || e.clientX >= window.innerWidth || e.clientY >= window.innerHeight
+    if (!outside) return
+    // Read here: these belong to the event, not to the async work below
+    deliverOutside(drag, e.screenX, e.screenY)
+  }
+
+  /**
+   * The destination was already pointed at, so it does not get asked for a
+   * second time. If the window let go over is showing a folder, the files go
+   * straight into it; only a target that cannot be identified falls back to
+   * staging copies for another drag. The row goes up before the lookup — a
+   * silent second after letting go is what makes anyone drag again.
+   */
+  const deliverOutside = async (drag: RemoteDrag, screenX: number, screenY: number) => {
+    const id = startTransfer('down', dragLabel(drag), 'Finding where you dropped it…')
+    const folder = await window.api.dropFolderAt(screenX, screenY).catch(() => null)
+    if (folder) await downloadInto(drag, folder, id)
+    else await stageForOsDrag(drag, id)
+  }
+
+  const stageForOsDrag = async (drag: RemoteDrag, existingId?: string) => {
+    const key = dragKey(drag.targets)
+    const id = existingId ?? startTransfer('down', dragLabel(drag))
+    const ready = { pct: 100, status: 'done' as const, detail: 'Ready — drag it out again to drop it' }
+
+    const alreadyStaged = await window.api.sftpDragReady(drag.server.id, drag.targets).catch(() => null)
+    if (alreadyStaged) {
+      stagedRef.current.set(key, alreadyStaged)
+      patchTransfer(id, ready)
+      sweepTransfers()
+      return
+    }
+
+    patchTransfer(id, { detail: 'Could not tell where that landed — preparing a copy' })
+    try {
+      const localPaths = await window.api.sftpStageDrag(drag.server, drag.targets, id)
+      stagedRef.current.set(key, localPaths)
+      patchTransfer(id, ready)
+      sweepTransfers()
+    } catch (err: unknown) {
+      patchTransfer(id, { status: 'error', error: err instanceof Error ? err.message : String(err) })
+    }
+  }
+
+  // ---- Drop into this pane ----
+
+  const acceptsDrag = (e: React.DragEvent): boolean => {
+    const types = e.dataTransfer.types
+    // A server-to-server copy would have to go through this machine; until it
+    // does, only a local pane can take what a remote pane picked up.
+    if (types.includes(REMOTE_DRAG_TYPE)) return backend.kind === 'local'
+    return types.includes('Files')
   }
 
   const handleDragOverPanel = (e: React.DragEvent) => {
-    if (e.dataTransfer.types.includes('Files')) {
-      e.preventDefault()
-      e.dataTransfer.dropEffect = 'copy'
-      setDragOver(true)
-    }
+    if (!acceptsDrag(e)) return
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'copy'
+    setDragOver(true)
   }
 
   const handleDragLeavePanel = (e: React.DragEvent) => {
     if (!dropRef.current?.contains(e.relatedTarget as Node)) setDragOver(false)
   }
 
-  // ---- Drop OS files → SFTP ----
-  // Phase 1: check ALL conflicts in parallel, show ONE dialog
-  // Phase 2: upload all allowed files in parallel
   const handleDropPanel = async (e: React.DragEvent) => {
+    if (!acceptsDrag(e)) return
     e.preventDefault()
     setDragOver(false)
     if (!currentPath) return
 
-    const uploadTargetPath = currentPath  // snapshot — user may navigate away
+    const remote = currentRemoteDrag()
+    if (remote) {
+      markHandledInApp()
+      await receiveRemoteDrop(remote, currentPath)
+      return
+    }
+
     const files = Array.from(e.dataTransfer.files)
     if (files.length === 0) return
+    if (backend.kind === 'local') await receiveLocalCopy(files, currentPath)
+    else await receiveUpload(files, currentPath)
+  }
 
-    const base = uploadTargetPath === '/' ? '' : uploadTargetPath
+  /** Files picked up in a remote pane, dropped here — fetched now, not before. */
+  const receiveRemoteDrop = async (drag: RemoteDrag, destPath: string) => {
+    if (drag.originId === paneId.current) return
+    await downloadInto(drag, destPath)
+    refreshIfStillHere(destPath)
+  }
 
-    // Build file info list — `id` doubles as the upload id the main process reports on
+  /**
+   * Fetches what a drag was carrying into a folder on this machine. A drop that
+   * left the window already has a row on screen and hands its id in, so the
+   * "where did that land" line turns into the transfer instead of stacking.
+   */
+  const downloadInto = async (drag: RemoteDrag, destPath: string, existingId?: string) => {
+    const names = drag.targets.map(t => baseName(t.path))
+    const choice = await resolveConflicts(destPath, names)
+    if (choice === 'cancel') {
+      if (existingId) setTransfers(prev => prev.filter(t => t.id !== existingId))
+      return
+    }
+
+    const id = existingId ?? startTransfer('down', dragLabel(drag), destPath)
+    patchTransfer(id, { detail: destPath })
+    try {
+      const result = await window.api.sftpDownloadTo(drag.server, drag.targets, destPath, choice, id)
+      patchTransfer(id, {
+        pct: 100,
+        status: result.saved === 0 ? 'skipped' : 'done',
+        detail: result.skipped > 0 ? `${destPath} · ${result.skipped} skipped` : destPath,
+      })
+      sweepTransfers()
+    } catch (err: unknown) {
+      patchTransfer(id, { status: 'error', error: err instanceof Error ? err.message : String(err) })
+    }
+  }
+
+  /** OS files dropped onto a local pane — a plain copy. */
+  const receiveLocalCopy = async (files: File[], destPath: string) => {
+    const sources = files.map(f => f.path).filter(Boolean)
+    if (sources.length === 0) return
+
+    const choice = await resolveConflicts(destPath, sources.map(baseName))
+    if (choice === 'cancel') return
+
+    const label = sources.length === 1 ? baseName(sources[0]) : `${sources.length} items`
+    const id = startTransfer('down', label, destPath)
+    try {
+      const result = await window.api.localCopyIn(destPath, sources, choice, id)
+      patchTransfer(id, {
+        pct: 100,
+        status: result.saved === 0 ? 'skipped' : 'done',
+        detail: result.skipped > 0 ? `${destPath} · ${result.skipped} skipped` : destPath,
+      })
+      sweepTransfers()
+    } catch (err: unknown) {
+      patchTransfer(id, { status: 'error', error: err instanceof Error ? err.message : String(err) })
+    }
+    refreshIfStillHere(destPath)
+  }
+
+  /** OS files dropped onto a remote pane — conflicts once, then all in parallel. */
+  const receiveUpload = async (files: File[], destPath: string) => {
+    if (!server) return
+
     const dropped = files.map(f => ({
-      id: `upload-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      id: newId('upload'),
       localPath: f.path,
       filename: f.name,
-      remotePath: `${base}/${f.name}`,
+      remotePath: backend.join(destPath, f.name),
     }))
 
     // One dropped on its own is turned away for the same reason the recursive
     // upload leaves behind every one it meets inside a tree
-    const refused = dropped.filter(f => NEVER_UPLOADED_DIRS.has(f.filename))
-    const fileInfos = dropped.filter(f => !NEVER_UPLOADED_DIRS.has(f.filename))
+    const refused = dropped.filter(f => NEVER_TRANSFERRED_DIRS.has(f.filename))
+    const candidates = dropped.filter(f => !NEVER_TRANSFERRED_DIRS.has(f.filename))
+    if (candidates.length === 0) return
 
-    // Check all conflicts simultaneously
-    const existsResults = await Promise.all(
-      fileInfos.map(f => window.api.sftpStat(server, f.remotePath))
-    )
-    const conflicting = fileInfos.filter((_, i) => existsResults[i]).map(f => f.filename)
+    const existing = await Promise.all(candidates.map(f => backend.exists(f.remotePath)))
+    const conflicting = candidates.filter((_, i) => existing[i]).map(f => f.filename)
 
-    let globalChoice: BulkConflictChoice | null = null
-
+    let choice: ConflictChoice = 'replace'
     if (conflicting.length > 0) {
-      globalChoice = await new Promise<BulkConflictChoice>(resolve =>
-        setBulkConflict({ conflicting, total: fileInfos.length, resolve })
+      choice = await new Promise<ConflictChoice>(resolve =>
+        setConflict({ conflicting, total: candidates.length, resolve })
       )
-      setBulkConflict(null)
-      if (globalChoice === 'cancel') return
+      setConflict(null)
+      if (choice === 'cancel') return
     }
 
-    // Decide which files to upload
-    const toUpload = fileInfos.filter((_, i) =>
-      !existsResults[i] || globalChoice === 'replace-all'
-    )
-    const toSkip = fileInfos.filter((_, i) => existsResults[i] && globalChoice === 'skip-all')
+    // Uploads have no rename-around, so "keep both" is not offered on this side
+    const toUpload = candidates.filter((_, i) => !existing[i] || choice === 'replace')
+    const toSkip = candidates.filter((_, i) => existing[i] && choice === 'skip')
 
-    // Add all to queue immediately
-    setUploads(prev => [
+    setTransfers(prev => [
       ...prev,
-      ...toUpload.map(f => ({ ...f, pct: 0, status: 'uploading' as const })),
-      ...toSkip.map(f => ({ ...f, pct: 100, status: 'skipped' as const })),
-      ...refused.map(f => ({ ...f, pct: 100, status: 'skipped' as const })),
+      ...toUpload.map(f => ({
+        id: f.id, direction: 'up' as const, label: f.filename, detail: destPath,
+        pct: 0, status: 'running' as const,
+      })),
+      ...[...toSkip, ...refused].map(f => ({
+        id: f.id, direction: 'up' as const, label: f.filename,
+        pct: 100, status: 'skipped' as const,
+      })),
     ])
 
-    // Upload all in parallel
-    await Promise.all(
-      toUpload.map(async f => {
-        try {
-          await window.api.sftpUploadWithProgress(server, f.localPath, f.remotePath, f.id)
-          setUploads(prev => prev.map(u => u.id === f.id ? { ...u, pct: 100, status: 'done' } : u))
-        } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err)
-          setUploads(prev => prev.map(u => u.id === f.id ? { ...u, status: 'error', error: msg } : u))
-        }
-      })
-    )
+    await Promise.all(toUpload.map(async f => {
+      try {
+        await window.api.sftpUploadWithProgress(server, f.localPath, f.remotePath, f.id)
+        patchTransfer(f.id, { pct: 100, status: 'done' })
+      } catch (err: unknown) {
+        patchTransfer(f.id, { status: 'error', error: err instanceof Error ? err.message : String(err) })
+      }
+    }))
 
-    // Refresh listing only if user is still in the upload destination folder
-    refreshIfStillHere(uploadTargetPath)
-
-    setTimeout(() => {
-      setUploads(prev => prev.filter(u => u.status === 'error' || u.status === 'uploading'))
-    }, 4000)
+    refreshIfStillHere(destPath)
+    sweepTransfers()
   }
 
   // ---- Notification upload ----
@@ -363,13 +601,11 @@ export default function SftpView({ server }: Props) {
       setNotifications(prev => prev.filter(n => n.id !== notif.id))
       if (snap) refreshIfStillHere(snap)
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : String(e))
+      showError(e)
     } finally {
       setUploadingNotifs(prev => { const s = new Set(prev); s.delete(notif.id); return s })
     }
   }
-
-  const canDownload = Array.from(selected).some(name => !entries.find(e => e.filename === name)?.isDirectory)
 
   // ---- Sorting ----
   // Directories stay grouped first regardless of the column, the way file
@@ -382,7 +618,7 @@ export default function SftpView({ server }: Props) {
       if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1
       switch (sort.column) {
         // Ties (directories have no size) fall back to the name so the order
-        // stays predictable instead of following the server's listing order.
+        // stays predictable instead of following the listing order.
         case 'size': return (a.attrs.size - b.attrs.size) * dir || byName(a, b)
         case 'mtime': return (a.attrs.mtime - b.attrs.mtime) * dir || byName(a, b)
         default: return byName(a, b) * dir
@@ -399,7 +635,7 @@ export default function SftpView({ server }: Props) {
 
   // ---- Selection ----
   // Lives below the sorting because a shift-range covers what is on screen, so
-  // it is measured over the sorted order rather than the server's listing.
+  // it is measured over the sorted order rather than the listing order.
   // Plain and ctrl clicks move the anchor, shift ones leave it where it is —
   // that is what lets the same range be stretched and shrunk from one end.
   const selectEntry = (filename: string, e: React.MouseEvent) => {
@@ -407,11 +643,8 @@ export default function SftpView({ server }: Props) {
     const from = sortedEntries.findIndex(en => en.filename === anchorRef.current)
     const to = sortedEntries.findIndex(en => en.filename === filename)
 
-    // Shift with no anchor to measure from — first click in a folder, or the
-    // anchor is gone after a refresh — has no range to draw and starts one.
     if (e.shiftKey && from !== -1 && to !== -1) {
       const range = sortedEntries.slice(Math.min(from, to), Math.max(from, to) + 1).map(en => en.filename)
-      // Ctrl+Shift adds the range to the selection, plain Shift replaces it
       setSelected(prev => new Set(additive ? [...prev, ...range] : range))
       return
     }
@@ -424,7 +657,16 @@ export default function SftpView({ server }: Props) {
     }
   }
 
-  // ---- Context menu (rendered via portal to avoid clipping) ----
+  // ---- Context menus (rendered via portal to avoid clipping) ----
+
+  const listCtxItems = [
+    { icon: '📁', label: 'New folder', action: () => { setShowNewDir(true); setListCtxMenu(null) } },
+    ...(backend.kind === 'remote'
+      ? [{ icon: '↑', label: 'Upload file', action: () => { handleUpload(); setListCtxMenu(null) } }]
+      : []),
+    { icon: '↺', label: 'Refresh', action: () => { if (currentPath) loadDir(currentPath); setListCtxMenu(null) } },
+  ]
+
   const ctxMenuEl = listCtxMenu ? createPortal(
     <>
       <div style={{ position: 'fixed', inset: 0, zIndex: 9998 }}
@@ -432,11 +674,7 @@ export default function SftpView({ server }: Props) {
         onContextMenu={e => { e.preventDefault(); setListCtxMenu(null) }}
       />
       <div className="ctx-menu" style={{ position: 'fixed', left: listCtxMenu.x, top: listCtxMenu.y, zIndex: 9999, minWidth: 190 }}>
-        {[
-          { icon: '📁', label: 'New folder', action: () => { setShowNewDir(true); setListCtxMenu(null) } },
-          { icon: '↑', label: 'Upload file', action: () => { handleUpload(); setListCtxMenu(null) } },
-          { icon: '↺', label: 'Refresh', action: () => { if (currentPath) loadDir(currentPath); setListCtxMenu(null) } },
-        ].map(item => (
+        {listCtxItems.map(item => (
           <button key={item.label} onClick={item.action} className="ctx-item">
             <span style={{ width: 18, textAlign: 'center', flexShrink: 0, color: 'var(--text-dim)' }}>{item.icon}</span>
             {item.label}
@@ -460,6 +698,15 @@ export default function SftpView({ server }: Props) {
         onContextMenu={e => { e.preventDefault(); setEntryCtxMenu(null) }}
       />
       <div className="ctx-menu" style={{ position: 'fixed', left: entryCtxMenu.x, top: entryCtxMenu.y, zIndex: 9999, minWidth: 200 }}>
+        {backend.kind === 'remote' && (
+          <button
+            className="ctx-item"
+            onClick={() => { setEntryCtxMenu(null); handleDownload() }}
+          >
+            <span style={{ width: 18, textAlign: 'center', flexShrink: 0, color: 'var(--text-dim)' }}>↓</span>
+            {entryMenuTargets.length > 1 ? `Download ${entryMenuTargets.length} items` : 'Download'}
+          </button>
+        )}
         <button
           className="ctx-item"
           disabled={entryMenuTargets.length > 1}
@@ -492,6 +739,10 @@ export default function SftpView({ server }: Props) {
     document.body
   ) : null
 
+  const dropLabel = currentRemoteDrag()
+    ? `Drop to download → ${currentPath ?? '…'}`
+    : `Drop to ${backend.kind === 'local' ? 'copy' : 'upload'} → ${currentPath ?? '…'}`
+
   return (
     <div ref={dropRef} className="sftp-view" style={{ position: 'relative' }}
       onDragOver={handleDragOverPanel}
@@ -519,33 +770,12 @@ export default function SftpView({ server }: Props) {
           background: 'rgba(122,162,247,0.1)', border: '2px dashed var(--accent)',
           borderRadius: 4, display: 'flex', alignItems: 'center', justifyContent: 'center', pointerEvents: 'none',
         }}>
-          <div style={{ fontSize: 20, color: 'var(--accent)', fontWeight: 600 }}>
-            Drop to upload → {currentPath ?? '…'}
-          </div>
+          <div style={{ fontSize: 20, color: 'var(--accent)', fontWeight: 600 }}>{dropLabel}</div>
         </div>
       )}
 
-      {/* Drag preparation hint — floats so the list does not shift mid-drag */}
-      {dragPrep && (
-        <div style={{
-          position: 'absolute', bottom: 14, left: 0, right: 0, zIndex: 55,
-          display: 'flex', justifyContent: 'center', pointerEvents: 'none',
-        }}>
-          <div style={{
-            display: 'flex', alignItems: 'center', gap: 8, padding: '7px 14px',
-            background: 'var(--bg3)', border: '1px solid var(--border)',
-            borderRadius: 'var(--r-md)', fontSize: 12,
-            boxShadow: '0 8px 24px rgba(0,0,0,0.45)',
-          }}>
-            {dragPrep.ready
-              ? <><span style={{ color: 'var(--green)' }}>✓</span><span><b>{dragPrep.label}</b> — ready, drag again to drop</span></>
-              : <><Spinner /><span>Fetching <b>{dragPrep.label}</b> — keep holding to drop</span></>}
-          </div>
-        </div>
-      )}
-
-      {/* Bulk conflict dialog */}
-      {bulkConflict && <BulkConflictDialog prompt={bulkConflict} />}
+      {/* Conflict dialog */}
+      {conflict && <ConflictDialog prompt={conflict} allowKeepBoth={backend.kind === 'local'} />}
 
       {/* File change notifications */}
       {notifications.length > 0 && (
@@ -571,24 +801,38 @@ export default function SftpView({ server }: Props) {
         </div>
       )}
 
-      {/* Upload queue */}
-      {uploads.length > 0 && (
+      {/* Transfer queue */}
+      {transfers.length > 0 && (
         <div style={{ padding: '4px 8px', display: 'flex', flexDirection: 'column', gap: 3 }}>
-          {uploads.map(u => (
-            <UploadRow key={u.id} item={u} onDismiss={id => setUploads(p => p.filter(x => x.id !== id))} />
+          {transfers.map(t => (
+            <TransferRow key={t.id} item={t} onDismiss={id => setTransfers(p => p.filter(x => x.id !== id))} />
           ))}
         </div>
       )}
 
       {/* Toolbar */}
       <div className="sftp-toolbar">
-        <button className="btn" onClick={goUp} disabled={!currentPath || currentPath === '/'}>↑</button>
-        <button className="btn" onClick={() => currentPath && loadDir(currentPath)} title="Refresh (F5)">↺</button>
+        <button className="btn" onClick={goUp} disabled={!currentPath || !backend.parent(currentPath)}>↑</button>
+        <button className="btn" onClick={() => currentPath && loadDir(currentPath)} title="Refresh">↺</button>
+        {roots.length > 1 && (
+          <select
+            className="btn"
+            value={roots.find(r => currentPath?.toUpperCase().startsWith(r.toUpperCase())) ?? ''}
+            onChange={e => e.target.value && loadDir(e.target.value)}
+            title="Drive"
+            style={{ padding: '0 4px' }}
+          >
+            <option value="" disabled>Drive</option>
+            {roots.map(r => <option key={r} value={r}>{r}</option>)}
+          </select>
+        )}
         <form onSubmit={e => { e.preventDefault(); loadDir(pathInput) }} style={{ flex: 1, display: 'flex' }}>
           <input className="sftp-path" value={pathInput} onChange={e => setPathInput(e.target.value)} />
         </form>
-        <button className="btn" onClick={handleUpload}>↑ Upload</button>
-        <button className="btn" onClick={handleDownload} disabled={!canDownload}>↓ Download</button>
+        {backend.kind === 'remote' && <button className="btn" onClick={handleUpload}>↑ Upload</button>}
+        {backend.kind === 'remote' && (
+          <button className="btn" onClick={handleDownload} disabled={selected.size === 0}>↓ Download</button>
+        )}
         <button className="btn" onClick={() => setShowNewDir(v => !v)}>+ Folder</button>
         <button
           className="btn btn-danger"
@@ -628,7 +872,7 @@ export default function SftpView({ server }: Props) {
             <div>Empty directory</div>
             <div style={{ marginTop: 8, display: 'flex', gap: 8 }}>
               <button className="btn" onClick={() => setShowNewDir(true)}>+ New folder</button>
-              <button className="btn" onClick={handleUpload}>↑ Upload</button>
+              {backend.kind === 'remote' && <button className="btn" onClick={handleUpload}>↑ Upload</button>}
               <button className="btn" onClick={() => currentPath && loadDir(currentPath)}>↺ Refresh</button>
             </div>
           </div>
@@ -644,10 +888,11 @@ export default function SftpView({ server }: Props) {
           <div
             key={entry.filename}
             className={`sftp-entry ${selected.has(entry.filename) ? 'selected' : ''}`}
-            draggable={!entry.isDirectory}
+            draggable
             onClick={e => selectEntry(entry.filename, e)}
             onDoubleClick={() => handleDoubleClick(entry)}
             onDragStart={e => handleDragStart(e, entry)}
+            onDragEnd={handleDragEnd}
             onContextMenu={e => {
               e.preventDefault()
               e.stopPropagation()
@@ -658,7 +903,7 @@ export default function SftpView({ server }: Props) {
               }
               setEntryCtxMenu({ x: e.clientX, y: e.clientY, filename: entry.filename })
             }}
-            title="Double-click to open/edit • Right-click for actions"
+            title="Double-click to open • Drag to a local pane to download • Right-click for actions"
           >
             <span className="sftp-entry-icon">{entry.isDirectory ? '📁' : getFileIcon(entry.filename)}</span>
             {renamingFile === entry.filename ? (
@@ -759,35 +1004,44 @@ function SortHeader({ label, column, sort, onSort, align }: {
   )
 }
 
-// ---- Upload progress row ----
-function UploadRow({ item, onDismiss }: { item: UploadItem; onDismiss: (id: string) => void }) {
-  const color = item.status === 'error' ? 'var(--red)' : item.status === 'skipped' ? 'var(--text-dim)' : item.status === 'done' ? 'var(--green)' : 'var(--accent)'
-  const icon = item.status === 'done' ? '✓' : item.status === 'error' ? '✕' : item.status === 'skipped' ? '⊘' : '↑'
-  const label = item.status === 'error' ? `Error: ${item.error}` : item.status === 'skipped' ? 'Skipped' : item.status === 'done' ? 'Done' : `${item.pct}%`
+// ---- Transfer progress row ----
+function TransferRow({ item, onDismiss }: { item: TransferItem; onDismiss: (id: string) => void }) {
+  const color = item.status === 'error' ? 'var(--red)'
+    : item.status === 'skipped' ? 'var(--text-dim)'
+    : item.status === 'done' ? 'var(--green)' : 'var(--accent)'
+  const icon = item.status === 'done' ? '✓'
+    : item.status === 'error' ? '✕'
+    : item.status === 'skipped' ? '⊘'
+    : item.direction === 'up' ? '↑' : '↓'
+  const label = item.status === 'error' ? `Error: ${item.error}`
+    : item.status === 'skipped' ? 'Skipped'
+    : item.status === 'done' ? 'Done' : `${item.pct}%`
 
-  // What is left of the total the upload was measured at. A file can grow while
-  // it is being read, so the remainder is floored instead of going negative.
-  const remaining = item.status === 'uploading' && item.total !== undefined && item.transferred !== undefined
+  // What is left of the total the transfer was measured at. A file can grow
+  // while it is being read, so the remainder is floored instead of going below zero.
+  const remaining = item.status === 'running' && item.total !== undefined && item.transferred !== undefined
     ? Math.max(0, item.total - item.transferred)
     : null
+
+  // The name of the file inside a folder wins over the standing detail line
+  const sub = (item.status === 'running' && item.currentFile) || item.detail
 
   return (
     <div className="sftp-notification" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 11px', background: 'var(--bg3)', border: '1px solid var(--border)', borderRadius: 'var(--r-md)', fontSize: 12 }}>
       <span style={{ color, width: 16, textAlign: 'center', flexShrink: 0 }}>{icon}</span>
       <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 1 }}>
-        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.filename}</span>
-        {/* Only a folder upload names a file — a single one is the row itself */}
-        {item.currentFile && item.status === 'uploading' && (
+        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.label}</span>
+        {sub && (
           <span
-            title={item.currentFile}
+            title={sub}
             style={{
               fontSize: 11, color: 'var(--text-dim)', fontFamily: 'var(--font-mono)',
               overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
             }}
-          >{item.currentFile}</span>
+          >{sub}</span>
         )}
       </div>
-      {item.status === 'uploading' && (
+      {item.status === 'running' && (
         <div style={{ width: 120, height: 6, background: 'var(--border)', borderRadius: 3, overflow: 'hidden', flexShrink: 0 }}>
           <div style={{ height: '100%', width: `${item.pct}%`, background: 'var(--accent)', borderRadius: 3, transition: 'width 0.2s' }} />
         </div>
@@ -801,15 +1055,17 @@ function UploadRow({ item, onDismiss }: { item: UploadItem; onDismiss: (id: stri
           </span>
         )}
       </div>
-      {item.status !== 'uploading' && (
+      {item.status !== 'running' && (
         <button onClick={() => onDismiss(item.id)} style={{ color: 'var(--text-dim)', fontSize: 11, flexShrink: 0 }}>✕</button>
       )}
     </div>
   )
 }
 
-// ---- Bulk conflict dialog ----
-function BulkConflictDialog({ prompt }: { prompt: BulkConflictPrompt }) {
+// ---- Conflict dialog ----
+// "Keep both" needs somewhere to put the renamed copy, which only the local
+// side can work out — an upload has no equivalent, so it is offered there.
+function ConflictDialog({ prompt, allowKeepBoth }: { prompt: ConflictPrompt; allowKeepBoth: boolean }) {
   const extra = prompt.conflicting.length - 3
   return (
     <div style={{
@@ -821,10 +1077,10 @@ function BulkConflictDialog({ prompt }: { prompt: BulkConflictPrompt }) {
         padding: 24, width: 400, boxShadow: '0 20px 60px rgba(0,0,0,0.6)',
       }}>
         <div style={{ fontSize: 15, fontWeight: 700, marginBottom: 6 }}>
-          {prompt.conflicting.length} file{prompt.conflicting.length !== 1 ? 's' : ''} already exist
+          {prompt.conflicting.length} item{prompt.conflicting.length !== 1 ? 's' : ''} already there
         </div>
         <div style={{ fontSize: 12, color: 'var(--text-dim)', marginBottom: 4 }}>
-          {prompt.conflicting.length} of {prompt.total} items will overwrite existing files:
+          {prompt.conflicting.length} of {prompt.total} would overwrite something at the destination:
         </div>
         <div style={{ marginBottom: 16, background: 'var(--bg2)', borderRadius: 6, padding: '8px 10px', fontSize: 12, maxHeight: 100, overflowY: 'auto' }}>
           {prompt.conflicting.slice(0, 3).map(name => (
@@ -833,14 +1089,19 @@ function BulkConflictDialog({ prompt }: { prompt: BulkConflictPrompt }) {
           {extra > 0 && <div style={{ color: 'var(--text-dim)', padding: '2px 0' }}>…and {extra} more</div>}
         </div>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-          <button className="btn btn-primary" style={{ padding: '8px 0' }} onClick={() => prompt.resolve('replace-all')}>
-            Replace all
+          {allowKeepBoth && (
+            <button className="btn btn-primary" style={{ padding: '8px 0', gridColumn: '1 / -1' }} onClick={() => prompt.resolve('keep-both')}>
+              Keep both — add “(2)” to the new one
+            </button>
+          )}
+          <button className={`btn${allowKeepBoth ? '' : ' btn-primary'}`} style={{ padding: '8px 0' }} onClick={() => prompt.resolve('replace')}>
+            Replace
           </button>
-          <button className="btn" style={{ padding: '8px 0' }} onClick={() => prompt.resolve('skip-all')}>
-            Skip all conflicts
+          <button className="btn" style={{ padding: '8px 0' }} onClick={() => prompt.resolve('skip')}>
+            Skip those
           </button>
           <button className="btn btn-danger" style={{ padding: '8px 0', gridColumn: '1 / -1' }} onClick={() => prompt.resolve('cancel')}>
-            Cancel upload
+            Cancel
           </button>
         </div>
       </div>

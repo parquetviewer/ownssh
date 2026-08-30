@@ -7,7 +7,7 @@
 **A desktop SSH & SFTP client that keeps your servers in a vault only your own devices can open.**
 
 Tabbed terminals and file panes in a splittable layout — with an end-to-end encrypted server list
-that syncs between your machines through a server you already own. No account, no cloud, no middleman.
+that syncs between your machines through a server you already own. No subscription, no cloud, no middleman.
 
 [![License](https://img.shields.io/badge/License-MIT-9ece6a?style=flat-square)](LICENSE)
 ![Platform](https://img.shields.io/badge/Windows%20%C2%B7%20macOS-16171f?style=flat-square)
@@ -25,13 +25,21 @@ that syncs between your machines through a server you already own. No account, n
 
 ## Why
 
-Most SSH clients ask you to hand your server list — passwords included — to somebody else's cloud so
-it can follow you between machines. OwnSSH does the same job without the middleman: the list is
-encrypted on your device, and it travels between your devices as an opaque blob through **a server
-you already own**. The host storing that blob cannot read it, and could not forge one if it tried.
+This project started as frustration with [Termius](https://termius.com). It is a capable client, but
+the one feature that starts to matter the moment you use a second machine — having your server list
+follow you — sits behind a subscription. And the way it follows you is through somebody else's cloud.
+
+Paying for software is fine. Paying for the privilege of handing a company your host list, your
+usernames and your passwords is a worse deal than it looks.
+
+OwnSSH does the same job with neither. The list is encrypted on your device and travels between your
+devices as an opaque blob through **a server you already own** — one from your own list, over the SFTP
+connection you already have. The host holding that blob cannot read it, and could not forge one if it
+tried. There is no account to create, nothing to renew, and no third party in the path.
 
 Everything else is the part you actually use every day: a terminal that survives being dragged around
-the layout, and an SFTP pane one keystroke away from it.
+the layout, an SFTP pane one keystroke away from it, and a pane showing a folder on this machine to
+drop things into.
 
 ---
 
@@ -52,14 +60,56 @@ the layout, and an SFTP pane one keystroke away from it.
 
 - A file-manager tab paired with every terminal.
 - **Multi-select** that behaves the way you expect: click, `Ctrl`/`Cmd`+click, and `Shift`+click for a range.
-- **Drag files out** of the pane and drop them anywhere in your OS — the whole selection, not just the
-  file under the cursor.
-- **Drag and drop uploads**, folders included. Recursive uploads report the current file name and the
-  bytes left, and `__pycache__` never gets carried to a server.
+- **Folders download too**, recursively. The whole tree is measured first, so the progress bar means
+  something, and the row names the file that is moving and the bytes still to go.
+- **Drag and drop uploads**, folders included. Recursive uploads report the same way.
+- **`__pycache__` never travels, in either direction** — not up to a server, not down from one, at any
+  depth of a transfer. It is regenerated build junk, and wherever it lands it is bytecode compiled for
+  an interpreter that is not the one at the destination.
 - **Open a remote file locally**, edit it in whatever editor you like, and OwnSSH notices the save and
   offers to push it back — atomically, never a half-written file on the server.
 - Rename, create folders, and recursive delete behind a confirmation. Symlinks are not followed.
 - Downloading a selection asks where to save **once**, not once per file.
+
+### Nothing is fetched until you drop it
+
+Dragging out of an SFTP pane transfers nothing. The drag carries only a description of what you picked
+up — drop it on a **local folder pane** and *that* is the moment the download starts, straight into
+that folder, with progress and a conflict prompt. Let go somewhere else and not a byte has moved.
+
+Dropping onto the desktop or a file manager cannot be lazy in quite the same way: the OS only accepts
+files that already exist on disk, and it never tells an application where a drop landed. So OwnSSH
+asks the question from the other side — *which folder is the window you let go over showing?* — and
+downloads into that folder directly. One gesture, and the transfer row names the destination.
+
+Only when the target cannot be identified — a browser, an editor, anything that is not a folder
+window — does it fall back to preparing the copies in the background, so a second drag can carry them
+out. A drag you let go of *inside* OwnSSH fetches nothing at all.
+
+> Resolving the folder is Windows-only for now, and it resolves the window's **current** folder:
+> dropping onto a subfolder's icon inside it puts the files in the folder you were looking at, not
+> inside that subfolder. The destination is always named in the transfer row.
+
+### Local folders
+
+- **Open any folder on this machine in a pane of its own** — the folder icon in the sidebar, or a
+  tab's context menu for one split off to the right, next to the server you are working on.
+- The same list, sorting, multi-select, rename, delete, and new-folder as the remote side; on Windows
+  there is a drive picker beside the path box.
+- Drag files **out** of it to the desktop or Explorer — they are already on disk, so it is instant.
+- Drop files **in** from the OS to copy them there.
+- And it is the drop target that makes the lazy drag above work.
+
+### When something is already there
+
+Every transfer that could overwrite asks once, for the whole set, before anything moves:
+
+| | |
+|---|---|
+| **Keep both** | The arriving copy becomes `report (2).txt`; a folder keeps its whole name — `my.backup` becomes `my.backup (2)`, not `my (2).backup` |
+| **Replace** | Overwrite what is there |
+| **Skip those** | Transfer only the ones that do not clash |
+| **Cancel** | Nothing moves |
 
 ### Panes and tabs
 
@@ -174,7 +224,7 @@ for a project this size, not an oversight waiting to be reported.
 | `Ctrl` + `Shift` + `C` | Copy the terminal selection |
 | `Ctrl` + `Shift` + `V` | Paste into the terminal |
 | `Ctrl` + `C` | Passed through to the remote process as `SIGINT` |
-| Click · `Ctrl`/`Cmd` + click · `Shift` + click | Select one · add to selection · select a range (SFTP) |
+| Click · `Ctrl`/`Cmd` + click · `Shift` + click | Select one · add to selection · select a range (file panes) |
 
 `Ctrl`+`Shift`+`*` was chosen on purpose: a terminal cannot express it separately from `Ctrl`+`*`, so
 intercepting it takes nothing away from the remote shell.
@@ -203,6 +253,10 @@ src/
     ssh-pool.ts            pooled SFTP connections (withSftp)
     ssh-manager.ts         terminal shell sessions + SFTP operations over the pool
     file-watcher.ts        open a remote file → watch it → push it back
+    sftp-transfer.ts       recursive downloads: walk the tree, then move it
+    drag-stage.ts          copies staged for a drag that leaves the window
+    drop-target.ts         which folder a drop outside the window landed on
+    local-fs.ts            the local half of a file pane
     vault-crypto.ts        the encrypted container format (pure node, no electron)
     vault.ts               root key, device identity, migration, adopting a foreign key
     pairing.ts             the pairing-code format (pure node)
@@ -214,7 +268,9 @@ src/
     App.tsx                server list, pane store, host key prompt queue
     store/usePaneStore.ts  the pane and tab tree (a plain hook, no state library)
     tab-surfaces.ts        persistent DOM containers that outlive tree rebuilds
-    components/            PaneLayout, TabBar, Terminal, SftpView, Sidebar,
+    fs-backend.ts          one file pane over two filesystems — remote and local
+    drag-session.ts        the drag in flight, which dataTransfer cannot carry
+    components/            PaneLayout, TabBar, Terminal, FilePane, Sidebar,
                            ServerForm, ServerIcon, HostKeyPrompt, SyncSettings
     styles.css             design tokens + component classes
   shared/types.ts          ServerConfig, SftpEntry, HostKeyRequest, SyncStatus, …

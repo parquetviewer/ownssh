@@ -17,6 +17,8 @@ interface Props {
   onMoveTab: (tabId: string, fromPane: string, toPane: string) => void
   onDropServer: (paneId: string, serverId: string, type: 'terminal' | 'sftp') => void
   onOpenCompanion: (paneId: string, serverId: string, type: 'terminal' | 'sftp', split: 'here' | 'h' | 'v') => void
+  /** Opens a folder from this machine, here or in a fresh split. */
+  onOpenLocal: (paneId: string, split?: 'h' | 'v') => void
 }
 
 export default function PaneLayout(props: Props) {
@@ -96,7 +98,7 @@ function SplitView({ node, ...rest }: Props & { node: SplitPane }) {
   )
 }
 
-function LeafView({ node, servers, activePaneId, onSetActivePane, onSplitPane, onClosePane, onCloseTab, onSetActiveTab, onMoveTab, onDropServer, onOpenCompanion }: Props & { node: LeafPane }) {
+function LeafView({ node, servers, activePaneId, onSetActivePane, onSplitPane, onClosePane, onCloseTab, onSetActiveTab, onMoveTab, onDropServer, onOpenCompanion, onOpenLocal }: Props & { node: LeafPane }) {
   const isActive = node.id === activePaneId
   const [dragHighlight, setDragHighlight] = React.useState(false)
   const surfaceHostRef = React.useRef<HTMLDivElement>(null)
@@ -179,6 +181,7 @@ function LeafView({ node, servers, activePaneId, onSetActivePane, onSplitPane, o
         onSplitV={() => onSplitPane(node.id, 'v')}
         onClosePane={() => onClosePane(node.id)}
         onOpenCompanion={(serverId, type, split) => onOpenCompanion(node.id, serverId, type, split)}
+        onOpenLocal={split => onOpenLocal(node.id, split)}
       />
 
       <div style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column', position: 'relative' }}>

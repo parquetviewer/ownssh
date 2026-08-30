@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron'
 import {
   ServerConfig, SftpEntry, SshConnectResult, HostKeyRequest, KnownHostEntry,
   TerminalSize, DeviceInfo, SyncStatus, SyncResult,
+  TransferTarget, TransferResult, ConflictPolicy, DragTarget,
 } from '../shared/types'
 
 /**
@@ -67,8 +68,10 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.invoke('sftp:stat', server, remotePath),
   sftpList: (server: ServerConfig, remotePath: string): Promise<SftpEntry[]> =>
     ipcRenderer.invoke('sftp:list', server, remotePath),
-  sftpDownload: (server: ServerConfig, remotePaths: string[]): Promise<{ saved: number; skipped: number }> =>
-    ipcRenderer.invoke('sftp:download', server, remotePaths),
+  sftpDownload: (server: ServerConfig, targets: TransferTarget[], transferId: string): Promise<TransferResult> =>
+    ipcRenderer.invoke('sftp:download', server, targets, transferId),
+  sftpDownloadTo: (server: ServerConfig, targets: TransferTarget[], destDir: string, policy: ConflictPolicy, transferId: string): Promise<TransferResult> =>
+    ipcRenderer.invoke('sftp:downloadTo', server, targets, destDir, policy, transferId),
   sftpUpload: (server: ServerConfig, remotePath: string): Promise<void> =>
     ipcRenderer.invoke('sftp:upload', server, remotePath),
   sftpMkdir: (server: ServerConfig, remotePath: string): Promise<void> =>
@@ -89,8 +92,12 @@ contextBridge.exposeInMainWorld('api', {
     subscribe<[string, string, ServerConfig]>('file:changed', cb),
 
   // Drag SFTP → OS: fetch the local copy, then hand it to the OS drag
-  sftpPrepareDrag: (server: ServerConfig, remotePaths: string[]): Promise<string[]> =>
-    ipcRenderer.invoke('sftp:prepareDrag', server, remotePaths),
+  sftpDragReady: (serverId: string, targets: DragTarget[]): Promise<string[] | null> =>
+    ipcRenderer.invoke('sftp:dragReady', serverId, targets),
+  sftpStageDrag: (server: ServerConfig, targets: DragTarget[], stageId: string): Promise<string[]> =>
+    ipcRenderer.invoke('sftp:stageDrag', server, targets, stageId),
+  dropFolderAt: (x: number, y: number): Promise<string | null> =>
+    ipcRenderer.invoke('drop:folderAt', x, y),
   sftpStartDrag: (localPaths: string[]): Promise<void> =>
     ipcRenderer.invoke('sftp:startDrag', localPaths),
 
@@ -99,4 +106,24 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.invoke('sftp:uploadWithProgress', server, localPath, remotePath, uploadId),
   onUploadProgress: (cb: (uploadId: string, pct: number, transferred: number, total: number, file: string) => void) =>
     subscribe<[string, number, number, number, string]>('sftp:uploadProgress', cb),
+
+  // Local filesystem — the other half of a file pane
+  localHomeDir: (): Promise<string> => ipcRenderer.invoke('local:homeDir'),
+  localRoots: (): Promise<string[]> => ipcRenderer.invoke('local:roots'),
+  localList: (dirPath: string): Promise<SftpEntry[]> => ipcRenderer.invoke('local:list', dirPath),
+  localExists: (p: string): Promise<boolean> => ipcRenderer.invoke('local:exists', p),
+  localMkdir: (p: string): Promise<void> => ipcRenderer.invoke('local:mkdir', p),
+  localDelete: (p: string): Promise<void> => ipcRenderer.invoke('local:delete', p),
+  localRename: (from: string, to: string): Promise<void> => ipcRenderer.invoke('local:rename', from, to),
+  localOpen: (p: string): Promise<void> => ipcRenderer.invoke('local:open', p),
+  localConflicts: (dir: string, names: string[]): Promise<string[]> =>
+    ipcRenderer.invoke('local:conflicts', dir, names),
+  localPickDir: (startPath?: string): Promise<string | null> =>
+    ipcRenderer.invoke('local:pickDir', startPath),
+  localCopyIn: (destDir: string, sources: string[], policy: ConflictPolicy, transferId: string): Promise<TransferResult> =>
+    ipcRenderer.invoke('local:copyIn', destDir, sources, policy, transferId),
+
+  // Downloads, drag staging and local copies all report here
+  onTransferProgress: (cb: (transferId: string, pct: number, transferred: number, total: number, file: string) => void) =>
+    subscribe<[string, number, number, number, string]>('transfer:progress', cb),
 })
