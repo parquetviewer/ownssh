@@ -81,9 +81,17 @@ Rechners, in das sich all das ablegen lässt.
 ### Nichts wird geholt, bevor Sie es ablegen
 
 Etwas aus einem SFTP-Panel herauszuziehen überträgt zunächst gar nichts. Der Drag trägt nur eine
-Beschreibung dessen, was Sie aufgenommen haben — legen Sie ihn auf einem **lokalen Ordner-Panel** ab,
-und *dann* beginnt der Download, direkt in diesen Ordner, mit Fortschritt und Konfliktabfrage. Lassen
-Sie ihn anderswo los, ist kein einziges Byte geflossen.
+Beschreibung dessen, was Sie aufgenommen haben; wo er landet, entscheidet den Rest:
+
+| Abgelegt auf | Was passiert |
+|---|---|
+| einem **lokalen Ordner-Panel** | Wird in diesen Ordner heruntergeladen |
+| dem SFTP-Panel **eines anderen Servers** | Wird dorthin kopiert, weitergereicht über diesen Rechner — die Bytes der Quelle fließen direkt ins Ziel, ohne Ihre Platte zu berühren |
+| einem anderen Ordner **desselben Servers** | Dieselbe Weiterleitung. SFTP kennt keine Möglichkeit, einen Host um eine eigene Kopie zu bitten, also läuft es trotzdem hier durch |
+
+In jedem Fall beginnt es beim Ablegen, mit Fortschritt und Konfliktabfrage. Lassen Sie ihn anderswo
+los, ist kein einziges Byte geflossen. Einträge zurück in den Ordner zu legen, aus dem sie stammen,
+oder einen Ordner in seinen eigenen Baum, wird abgelehnt statt sich selbst zu überschreiben.
 
 Beim Desktop oder einem Dateimanager funktioniert die Trägheit etwas anders: Das Betriebssystem nimmt
 nur Dateien an, die bereits auf der Platte liegen, und verrät einer Anwendung nie, wo ein Drop gelandet
@@ -203,7 +211,9 @@ npm run dist
 
 Die fertige Anwendung liegt anschließend in `release/`. Unter Windows genügt auch ein Doppelklick auf
 **`build.bat`** — das Skript installiert bei Bedarf die Abhängigkeiten, baut, packt und kommt ohne
-Administratorrechte aus.
+Administratorrechte aus. Unter macOS erledigt **`./build.sh`** dasselbe; mit `--install` tauscht es
+zusätzlich die frische Version in `/Applications` aus, sodass ein Dock-Symbol, das dorthin zeigt, die
+neue Version startet.
 
 <details>
 <summary>Falls das Packen unter Windows beim Entpacken von <code>winCodeSign</code> fehlschlägt</summary>
@@ -275,7 +285,8 @@ src/
     ssh-pool.ts            gepoolte SFTP-Verbindungen (withSftp)
     ssh-manager.ts         Shell-Sitzungen der Terminals + SFTP-Operationen über den Pool
     file-watcher.ts        entfernte Datei öffnen → beobachten → zurückschreiben
-    sftp-transfer.ts       rekursive Downloads: erst den Baum gehen, dann holen
+    sftp-transfer.ts       rekursive Übertragungen: erst den Baum gehen, dann holen
+    unique-name.ts         die "Beide behalten"-Regel, von beiden Seiten genutzt
     drag-stage.ts          Kopien für einen Drag, der das Fenster verlässt
     drop-target.ts         auf welchem Ordner ein Drop außerhalb gelandet ist
     local-fs.ts            die lokale Hälfte eines Dateipanels

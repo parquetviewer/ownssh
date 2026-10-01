@@ -17,7 +17,11 @@ import {
 import { withSftp, closeAllConnections } from './ssh-pool'
 import { setPromptWindow, resolveHostKeyRequest, listKnownHosts, forgetHost } from './known-hosts'
 import { openRemoteFile, uploadFileAtomic, stopWatching, cleanupAllWatchers } from './file-watcher'
-import { planDownload, runDownload } from './sftp-transfer'
+import {
+  planDownload, runDownload, planRemoteCopy, runRemoteCopy,
+  ensureRemoteDir, posixJoin, posixBase,
+} from './sftp-transfer'
+import { nextFreeName } from './unique-name'
 import { stagedPaths, stageForDrag, clearDragStaging } from './drag-stage'
 import { resolveDropFolder } from './drop-target'
 import {
@@ -219,7 +223,7 @@ function progressSender(e: IpcMainInvokeEvent, transferId: string) {
   let lastSentAt = 0
   return (transferred: number, total: number, file: string) => {
     if (e.sender.isDestroyed()) return
-    const pct = total > 0 ? Math.round((transferred / total) * 100) : 100
+    const pct = total > 0 ? Math.min(100, Math.round((transferred / total) * 100)) : 100
     if (pct === lastPct && (file === lastFile || Date.now() - lastSentAt < 120)) return
     lastPct = pct
     lastFile = file
@@ -361,6 +365,47 @@ ipcMain.handle('sftp:download', async (e, server: ServerConfig, targets: Transfe
   return runPlannedDownload(e, server, targets, dir, policy, transferId)
 })
 
+/** Which of `names` are already in a directory on that server. */
+ipcMain.handle('sftp:conflicts', async (_e, server: ServerConfig, dir: string, names: string[]) => {
+  // One listing rather than a stat per name — a selection of thirty would
+  // otherwise be thirty round trips before anything starts moving.
+  const present = new Set((await sftpList(server, dir)).map(entry => entry.filename))
+  return names.filter(name => present.has(name))
+})
+
+/**
+ * Server to server. SFTP cannot tell one host to hand bytes to another, so the
+ * copy is relayed through here; what this decides first is the name each target
+ * lands under, which needs the destination listing the conflict prompt used.
+ */
+ipcMain.handle('sftp:copyRemote', async (
+  e, sourceServer: ServerConfig, targets: TransferTarget[],
+  targetServer: ServerConfig, destDir: string, policy: ConflictPolicy, transferId: string
+) => {
+  const taken = new Set((await sftpList(targetServer, destDir)).map(entry => entry.filename))
+  const pairs: Array<{ from: string; to: string }> = []
+  let skipped = 0
+
+  for (const target of targets) {
+    const name = posixBase(target.path)
+    let finalName = name
+    if (taken.has(name)) {
+      if (policy === 'skip') { skipped += 1; continue }
+      if (policy === 'keep-both') {
+        finalName = nextFreeName(name, target.isDirectory, candidate => taken.has(candidate))
+      }
+    }
+    // Claimed as we go, so two arrivals wanting the same "(2)" cannot collide
+    taken.add(finalName)
+    pairs.push({ from: target.path, to: posixJoin(destDir, finalName) })
+  }
+
+  if (pairs.length === 0) return { saved: 0, skipped }
+  const plan = await planRemoteCopy(sourceServer, pairs)
+  await runRemoteCopy(sourceServer, targetServer, plan, destDir, progressSender(e, transferId))
+  return { saved: pairs.length - plan.skipped, skipped: skipped + plan.skipped }
+})
+
 /** The destination is already known — a drop onto a local pane. */
 ipcMain.handle('sftp:downloadTo', (
   e, server: ServerConfig, targets: TransferTarget[], destDir: string,
@@ -381,8 +426,10 @@ ipcMain.handle('sftp:rename', (_e, server: ServerConfig, oldPath: string, newPat
 )
 
 // --- IPC: File open/watch/upload ---
-ipcMain.handle('file:open', async (_e, server: ServerConfig, remotePath: string) => {
-  const { localPath } = await openRemoteFile(server, remotePath, requireWindow())
+ipcMain.handle('file:open', async (e, server: ServerConfig, remotePath: string, transferId?: string) => {
+  const send = transferId ? progressSender(e, transferId) : undefined
+  const onProgress = send ? (transferred: number, total: number) => send(transferred, total, '') : undefined
+  const { localPath } = await openRemoteFile(server, remotePath, requireWindow(), onProgress)
   const error = await shell.openPath(localPath)
   if (error) throw new Error(error)
   return { localPath }
@@ -440,7 +487,7 @@ ipcMain.handle('sftp:uploadWithProgress', async (e, server: ServerConfig, localP
   let lastSentAt = 0
   const onProgress = (bytes: number, localFile: string) => {
     transferred += bytes
-    const pct = totalBytes > 0 ? Math.round((transferred / totalBytes) * 100) : 100
+    const pct = totalBytes > 0 ? Math.min(100, Math.round((transferred / totalBytes) * 100)) : 100
     // Named relative to what was dropped, so the renderer shows admin/models.py
     // rather than the whole path from the drive root. A single file is its own
     // row already and reports no name.
@@ -522,18 +569,6 @@ function uploadFileStream(
 }
 
 /** mkdir that tolerates an existing directory but not other failures. */
-function ensureRemoteDir(sftp: SFTPWrapper, remotePath: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    sftp.mkdir(remotePath, err => {
-      if (!err) return resolve()
-      sftp.stat(remotePath, (statErr, stats) => {
-        if (!statErr && stats.isDirectory()) return resolve()
-        reject(err)
-      })
-    })
-  })
-}
-
 async function uploadDirRecursive(
   sftp: SFTPWrapper,
   localDir: string,

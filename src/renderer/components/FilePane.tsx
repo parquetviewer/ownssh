@@ -19,7 +19,7 @@ interface Props {
 
 interface TransferItem {
   id: string
-  direction: 'up' | 'down'
+  direction: 'up' | 'down' | 'across'
   /** One file name, or "3 items" for a set. */
   label: string
   /** Where it is headed, or what stage it is at. */
@@ -32,6 +32,8 @@ interface TransferItem {
   total?: number
   /** File inside the folder that is moving right now. */
   currentFile?: string
+  /** When this row last heard anything — one that has gone quiet can be hidden. */
+  updatedAt: number
 }
 
 type ConflictChoice = ConflictPolicy | 'cancel'
@@ -39,6 +41,8 @@ type ConflictChoice = ConflictPolicy | 'cancel'
 interface ConflictPrompt {
   conflicting: string[]
   total: number
+  /** Only a destination this app names itself can rename around a clash. */
+  keepBoth: boolean
   resolve: (choice: ConflictChoice) => void
 }
 
@@ -62,6 +66,14 @@ function formatDate(ts: number): string {
 const baseName = (p: string): string => p.split('/').filter(Boolean).pop() ?? p
 
 const newId = (prefix: string) => `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`
+
+/**
+ * How long a running row may say nothing before it is offered a ✕. Generous on
+ * purpose: one enormous file only reports on the whole percent, so a slow link
+ * can genuinely be quiet for a while — and the ✕ only hides a row, so offering
+ * it to a transfer that turns out to be alive costs nothing.
+ */
+const STALL_MS = 30_000
 
 /** Identifies a set of drag targets together with the state the listing showed. */
 const dragKey = (targets: DragTarget[]): string =>
@@ -89,7 +101,7 @@ export default function FilePane({ server, localPath }: Props) {
   const [renamingFile, setRenamingFile] = useState<string | null>(null)
   const [renameValue, setRenameValue] = useState('')
   const [transfers, setTransfers] = useState<TransferItem[]>([])
-  const [conflict, setConflict] = useState<ConflictPrompt | null>(null)
+  const [conflicts, setConflicts] = useState<ConflictPrompt[]>([])
   const [listCtxMenu, setListCtxMenu] = useState<{ x: number; y: number } | null>(null)
   const [entryCtxMenu, setEntryCtxMenu] = useState<{ x: number; y: number; filename: string } | null>(null)
   const [pendingDelete, setPendingDelete] = useState<string[] | null>(null)
@@ -160,7 +172,7 @@ export default function FilePane({ server, localPath }: Props) {
   // ---- Transfer progress ----
 
   const patchTransfer = useCallback((id: string, patch: Partial<TransferItem>) => {
-    setTransfers(prev => prev.map(t => (t.id === id ? { ...t, ...patch } : t)))
+    setTransfers(prev => prev.map(t => (t.id === id ? { ...t, ...patch, updatedAt: Date.now() } : t)))
   }, [])
 
   const onProgress = useCallback((id: string, pct: number, transferred: number, total: number, file: string) => {
@@ -169,7 +181,10 @@ export default function FilePane({ server, localPath }: Props) {
       // ones that are not ours untouched instead of re-rendering on each tick.
       if (!prev.some(t => t.id === id)) return prev
       return prev.map(t => (t.id === id
-        ? { ...t, pct, transferred, total, currentFile: file || undefined, status: 'running' as const }
+        ? {
+          ...t, pct, transferred, total, currentFile: file || undefined,
+          status: 'running' as const, updatedAt: Date.now(),
+        }
         : t))
     })
   }, [])
@@ -184,11 +199,24 @@ export default function FilePane({ server, localPath }: Props) {
     }, 4000)
   }
 
-  const startTransfer = (direction: 'up' | 'down', label: string, detail?: string): string => {
+  const startTransfer = (direction: TransferItem['direction'], label: string, detail?: string): string => {
     const id = newId('tx')
-    setTransfers(prev => [...prev, { id, direction, label, detail, pct: 0, status: 'running' }])
+    setTransfers(prev => [...prev, {
+      id, direction, label, detail, pct: 0, status: 'running', updatedAt: Date.now(),
+    }])
     return id
   }
+
+  // A row that has gone quiet gets a way out, so nothing can sit on screen for
+  // good. The clock only runs while something is still supposed to be moving,
+  // and it is what makes the ✕ appear without anything being clicked first.
+  const [now, setNow] = useState(() => Date.now())
+  const anyRunning = transfers.some(t => t.status === 'running')
+  useEffect(() => {
+    if (!anyRunning) return
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [anyRunning])
 
   useEffect(() => window.api.onFileChanged((changedLocal, remotePath, srv) => {
     if (!server || srv.id !== server.id) return
@@ -213,7 +241,19 @@ export default function FilePane({ server, localPath }: Props) {
       loadDir(full)
       return
     }
-    try { await backend.open(full) } catch (e: unknown) { showError(e) }
+    if (!server) {
+      try { await backend.open(full) } catch (e: unknown) { showError(e) }
+      return
+    }
+    // Opening a remote file is a download first, so it gets a row like one
+    const id = startTransfer('down', entry.filename, 'Opening…')
+    try {
+      await window.api.fileOpen(server, full, id)
+      patchTransfer(id, { pct: 100, status: 'done', detail: undefined })
+      sweepTransfers()
+    } catch (err: unknown) {
+      patchTransfer(id, { status: 'error', error: err instanceof Error ? err.message : String(err) })
+    }
   }
 
   // ---- Toolbar actions ----
@@ -314,18 +354,33 @@ export default function FilePane({ server, localPath }: Props) {
   // ---- Conflicts ----
 
   /**
+   * Queues a question and waits for its answer. Transfers arrive whenever they
+   * arrive, so two of them can need asking at once — with a single slot the
+   * second question replaced the first, and whatever was waiting on the replaced
+   * one never heard back and sat at 0% for good.
+   */
+  const askConflict = (prompt: Omit<ConflictPrompt, 'resolve'>): Promise<ConflictChoice> =>
+    new Promise<ConflictChoice>(resolve => setConflicts(prev => [...prev, { ...prompt, resolve }]))
+
+  /** Answers the question on screen and lets the next one through. */
+  const answerConflict = (choice: ConflictChoice) => {
+    const current = conflicts[0]
+    setConflicts(prev => prev.slice(1))
+    current?.resolve(choice)
+  }
+
+  /**
    * Asks once for the whole set, or returns 'replace' when nothing clashes.
-   * Only a local pane receives a drop it has to resolve this way — an upload
-   * checks the remote side itself, because it needs the per-file answers.
+   * Answered by whichever side this pane is showing; an upload does its own,
+   * because it needs the per-file answers rather than one verdict.
    */
   const resolveConflicts = async (dir: string, names: string[]): Promise<ConflictChoice> => {
-    const clashes = await window.api.localConflicts(dir, names)
+    const clashes = backend.kind === 'local'
+      ? await window.api.localConflicts(dir, names)
+      : await window.api.sftpConflicts(server!, dir, names)
+
     if (clashes.length === 0) return 'replace'
-    const choice = await new Promise<ConflictChoice>(resolve =>
-      setConflict({ conflicting: clashes, total: names.length, resolve })
-    )
-    setConflict(null)
-    return choice
+    return askConflict({ conflicting: clashes, total: names.length, keepBoth: true })
   }
 
   // ---- Drag out of this pane ----
@@ -439,9 +494,10 @@ export default function FilePane({ server, localPath }: Props) {
 
   const acceptsDrag = (e: React.DragEvent): boolean => {
     const types = e.dataTransfer.types
-    // A server-to-server copy would have to go through this machine; until it
-    // does, only a local pane can take what a remote pane picked up.
-    if (types.includes(REMOTE_DRAG_TYPE)) return backend.kind === 'local'
+    // Either side can take what a remote pane picked up: a local pane downloads
+    // it, another server has it relayed through here. Whether this particular
+    // drop makes sense is settled on the drop, where the payload is readable.
+    if (types.includes(REMOTE_DRAG_TYPE)) return true
     return types.includes('Files')
   }
 
@@ -478,8 +534,68 @@ export default function FilePane({ server, localPath }: Props) {
   /** Files picked up in a remote pane, dropped here — fetched now, not before. */
   const receiveRemoteDrop = async (drag: RemoteDrag, destPath: string) => {
     if (drag.originId === paneId.current) return
-    await downloadInto(drag, destPath)
+
+    if (backend.kind === 'local') {
+      await downloadInto(drag, destPath)
+      refreshIfStillHere(destPath)
+      return
+    }
+
+    const refusal = refuseSelfCopy(drag, destPath)
+    if (refusal) { setError(refusal); return }
+    await copyInto(drag, destPath)
     refreshIfStillHere(destPath)
+  }
+
+  /**
+   * A copy that would read and write the same paths. Landing an entry back in
+   * the folder it came from would overwrite it with itself, and a folder
+   * dropped inside its own tree would copy a snapshot of itself into itself —
+   * neither is what the gesture meant.
+   */
+  const refuseSelfCopy = (drag: RemoteDrag, destPath: string): string | null => {
+    if (!server || drag.server.id !== server.id) return null
+
+    const parentOf = (p: string) => p.slice(0, p.lastIndexOf('/')) || '/'
+    if (drag.targets.some(t => parentOf(t.path) === destPath)) {
+      return 'Those are already in this folder.'
+    }
+    const inside = drag.targets.find(t => t.isDirectory && destPath.startsWith(t.path + '/'))
+    if (inside) return baseName(inside.path) + ' cannot be copied into itself.'
+    return null
+  }
+
+  /** Server to server — relayed through this machine, never touching the disk. */
+  const copyInto = async (drag: RemoteDrag, destPath: string) => {
+    if (!server) return
+    const id = startTransfer('across', dragLabel(drag), drag.server.name + ' -> ' + destPath)
+    const names = drag.targets.map(t => baseName(t.path))
+
+    let choice: ConflictChoice
+    try {
+      choice = await resolveConflicts(destPath, names)
+    } catch (err: unknown) {
+      patchTransfer(id, { status: 'error', error: err instanceof Error ? err.message : String(err) })
+      return
+    }
+    if (choice === 'cancel') {
+      setTransfers(prev => prev.filter(t => t.id !== id))
+      return
+    }
+
+    try {
+      const result = await window.api.sftpCopyRemote(
+        drag.server, drag.targets, server, destPath, choice, id
+      )
+      patchTransfer(id, {
+        pct: 100,
+        status: result.saved === 0 ? 'skipped' : 'done',
+        detail: result.skipped > 0 ? destPath + ' · ' + result.skipped + ' skipped' : destPath,
+      })
+      sweepTransfers()
+    } catch (err: unknown) {
+      patchTransfer(id, { status: 'error', error: err instanceof Error ? err.message : String(err) })
+    }
   }
 
   /**
@@ -488,15 +604,25 @@ export default function FilePane({ server, localPath }: Props) {
    * "where did that land" line turns into the transfer instead of stacking.
    */
   const downloadInto = async (drag: RemoteDrag, destPath: string, existingId?: string) => {
+    const id = existingId ?? startTransfer('down', dragLabel(drag), destPath)
+    // Where it is headed is named before anything is asked: a row still saying
+    // it is looking for the drop while a question waits behind it reads as a
+    // hang, which is exactly what a lost question used to be.
+    patchTransfer(id, { detail: destPath })
+
     const names = drag.targets.map(t => baseName(t.path))
-    const choice = await resolveConflicts(destPath, names)
+    let choice: ConflictChoice
+    try {
+      choice = await resolveConflicts(destPath, names)
+    } catch (err: unknown) {
+      patchTransfer(id, { status: 'error', error: err instanceof Error ? err.message : String(err) })
+      return
+    }
     if (choice === 'cancel') {
-      if (existingId) setTransfers(prev => prev.filter(t => t.id !== existingId))
+      setTransfers(prev => prev.filter(t => t.id !== id))
       return
     }
 
-    const id = existingId ?? startTransfer('down', dragLabel(drag), destPath)
-    patchTransfer(id, { detail: destPath })
     try {
       const result = await window.api.sftpDownloadTo(drag.server, drag.targets, destPath, choice, id)
       patchTransfer(id, {
@@ -515,7 +641,10 @@ export default function FilePane({ server, localPath }: Props) {
     const sources = files.map(f => f.path).filter(Boolean)
     if (sources.length === 0) return
 
-    const choice = await resolveConflicts(destPath, sources.map(baseName))
+    let choice: ConflictChoice
+    try {
+      choice = await resolveConflicts(destPath, sources.map(baseName))
+    } catch (e: unknown) { showError(e); return }
     if (choice === 'cancel') return
 
     const label = sources.length === 1 ? baseName(sources[0]) : `${sources.length} items`
@@ -556,10 +685,7 @@ export default function FilePane({ server, localPath }: Props) {
 
     let choice: ConflictChoice = 'replace'
     if (conflicting.length > 0) {
-      choice = await new Promise<ConflictChoice>(resolve =>
-        setConflict({ conflicting, total: candidates.length, resolve })
-      )
-      setConflict(null)
+      choice = await askConflict({ conflicting, total: candidates.length, keepBoth: false })
       if (choice === 'cancel') return
     }
 
@@ -571,11 +697,11 @@ export default function FilePane({ server, localPath }: Props) {
       ...prev,
       ...toUpload.map(f => ({
         id: f.id, direction: 'up' as const, label: f.filename, detail: destPath,
-        pct: 0, status: 'running' as const,
+        pct: 0, status: 'running' as const, updatedAt: Date.now(),
       })),
       ...[...toSkip, ...refused].map(f => ({
         id: f.id, direction: 'up' as const, label: f.filename,
-        pct: 100, status: 'skipped' as const,
+        pct: 100, status: 'skipped' as const, updatedAt: Date.now(),
       })),
     ])
 
@@ -740,7 +866,7 @@ export default function FilePane({ server, localPath }: Props) {
   ) : null
 
   const dropLabel = currentRemoteDrag()
-    ? `Drop to download → ${currentPath ?? '…'}`
+    ? `Drop to ${backend.kind === 'local' ? 'download' : 'copy'} → ${currentPath ?? '…'}`
     : `Drop to ${backend.kind === 'local' ? 'copy' : 'upload'} → ${currentPath ?? '…'}`
 
   return (
@@ -774,8 +900,10 @@ export default function FilePane({ server, localPath }: Props) {
         </div>
       )}
 
-      {/* Conflict dialog */}
-      {conflict && <ConflictDialog prompt={conflict} allowKeepBoth={backend.kind === 'local'} />}
+      {/* Conflict dialog — asked one at a time, the rest of the queue behind it */}
+      {conflicts.length > 0 && (
+        <ConflictDialog prompt={conflicts[0]} waiting={conflicts.length - 1} onAnswer={answerConflict} />
+      )}
 
       {/* File change notifications */}
       {notifications.length > 0 && (
@@ -805,7 +933,12 @@ export default function FilePane({ server, localPath }: Props) {
       {transfers.length > 0 && (
         <div style={{ padding: '4px 8px', display: 'flex', flexDirection: 'column', gap: 3 }}>
           {transfers.map(t => (
-            <TransferRow key={t.id} item={t} onDismiss={id => setTransfers(p => p.filter(x => x.id !== id))} />
+            <TransferRow
+              key={t.id}
+              item={t}
+              stalled={t.status === 'running' && now - t.updatedAt > STALL_MS}
+              onDismiss={id => setTransfers(p => p.filter(x => x.id !== id))}
+            />
           ))}
         </div>
       )}
@@ -1005,14 +1138,21 @@ function SortHeader({ label, column, sort, onSort, align }: {
 }
 
 // ---- Transfer progress row ----
-function TransferRow({ item, onDismiss }: { item: TransferItem; onDismiss: (id: string) => void }) {
+function TransferRow({ item, stalled, onDismiss }: {
+  item: TransferItem
+  /** Running, but nothing has been reported for a while — see STALL_MS. */
+  stalled: boolean
+  onDismiss: (id: string) => void
+}) {
   const color = item.status === 'error' ? 'var(--red)'
     : item.status === 'skipped' ? 'var(--text-dim)'
-    : item.status === 'done' ? 'var(--green)' : 'var(--accent)'
+    : item.status === 'done' ? 'var(--green)'
+    : stalled ? 'var(--text-dim)' : 'var(--accent)'
   const icon = item.status === 'done' ? '✓'
     : item.status === 'error' ? '✕'
     : item.status === 'skipped' ? '⊘'
-    : item.direction === 'up' ? '↑' : '↓'
+    : item.direction === 'up' ? '↑'
+    : item.direction === 'across' ? '→' : '↓'
   const label = item.status === 'error' ? `Error: ${item.error}`
     : item.status === 'skipped' ? 'Skipped'
     : item.status === 'done' ? 'Done' : `${item.pct}%`
@@ -1055,22 +1195,39 @@ function TransferRow({ item, onDismiss }: { item: TransferItem; onDismiss: (id: 
           </span>
         )}
       </div>
-      {item.status !== 'running' && (
-        <button onClick={() => onDismiss(item.id)} style={{ color: 'var(--text-dim)', fontSize: 11, flexShrink: 0 }}>✕</button>
+      {/* A row that has gone quiet can be cleared too — it only hides the row,
+          so the wording says as much rather than promising a cancel. */}
+      {(item.status !== 'running' || stalled) && (
+        <button
+          onClick={() => onDismiss(item.id)}
+          title={stalled ? 'Nothing reported for a while — hide this row (it does not stop the transfer)' : 'Hide'}
+          style={{ color: 'var(--text-dim)', fontSize: 11, flexShrink: 0 }}
+        >✕</button>
       )}
     </div>
   )
 }
 
 // ---- Conflict dialog ----
-// "Keep both" needs somewhere to put the renamed copy, which only the local
-// side can work out — an upload has no equivalent, so it is offered there.
-function ConflictDialog({ prompt, allowKeepBoth }: { prompt: ConflictPrompt; allowKeepBoth: boolean }) {
+// "Keep both" is offered wherever this app picks the name it writes under; an
+// upload hands the name straight to the server, so it has no equivalent.
+//
+// Rendered through a portal over the whole window rather than inside the pane:
+// a transfer cannot move until this is answered, and a pane squeezed short
+// enough to clip the question would leave it waiting on something invisible.
+function ConflictDialog({ prompt, waiting, onAnswer }: {
+  prompt: ConflictPrompt
+  /** How many more of these are queued behind this one. */
+  waiting: number
+  onAnswer: (choice: ConflictChoice) => void
+}) {
+  const allowKeepBoth = prompt.keepBoth
   const extra = prompt.conflicting.length - 3
-  return (
+  return createPortal(
     <div style={{
-      position: 'absolute', inset: 0, zIndex: 100,
+      position: 'fixed', inset: 0, zIndex: 10000,
       background: 'rgba(0,0,0,0.6)', display: 'flex', alignItems: 'center', justifyContent: 'center',
+      overflow: 'auto',
     }}>
       <div style={{
         background: 'var(--bg3)', border: '1px solid var(--border)', borderRadius: 10,
@@ -1090,22 +1247,28 @@ function ConflictDialog({ prompt, allowKeepBoth }: { prompt: ConflictPrompt; all
         </div>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
           {allowKeepBoth && (
-            <button className="btn btn-primary" style={{ padding: '8px 0', gridColumn: '1 / -1' }} onClick={() => prompt.resolve('keep-both')}>
+            <button className="btn btn-primary" style={{ padding: '8px 0', gridColumn: '1 / -1' }} onClick={() => onAnswer('keep-both')}>
               Keep both — add “(2)” to the new one
             </button>
           )}
-          <button className={`btn${allowKeepBoth ? '' : ' btn-primary'}`} style={{ padding: '8px 0' }} onClick={() => prompt.resolve('replace')}>
+          <button className={`btn${allowKeepBoth ? '' : ' btn-primary'}`} style={{ padding: '8px 0' }} onClick={() => onAnswer('replace')}>
             Replace
           </button>
-          <button className="btn" style={{ padding: '8px 0' }} onClick={() => prompt.resolve('skip')}>
+          <button className="btn" style={{ padding: '8px 0' }} onClick={() => onAnswer('skip')}>
             Skip those
           </button>
-          <button className="btn btn-danger" style={{ padding: '8px 0', gridColumn: '1 / -1' }} onClick={() => prompt.resolve('cancel')}>
+          <button className="btn btn-danger" style={{ padding: '8px 0', gridColumn: '1 / -1' }} onClick={() => onAnswer('cancel')}>
             Cancel
           </button>
         </div>
+        {waiting > 0 && (
+          <div style={{ marginTop: 10, fontSize: 11, color: 'var(--text-dim)', textAlign: 'center' }}>
+            {waiting} more transfer{waiting !== 1 ? 's' : ''} waiting to ask
+          </div>
+        )}
       </div>
-    </div>
+    </div>,
+    document.body
   )
 }
 

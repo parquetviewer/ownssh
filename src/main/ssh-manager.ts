@@ -190,9 +190,15 @@ export function sftpIsDirectory(server: ServerConfig, remotePath: string): Promi
   })).catch(() => false)
 }
 
-export function sftpDownload(server: ServerConfig, remotePath: string, localPath: string): Promise<void> {
+export function sftpDownload(
+  server: ServerConfig,
+  remotePath: string,
+  localPath: string,
+  onProgress?: (transferred: number, total: number) => void
+): Promise<void> {
   return withSftp(server, sftp => new Promise<void>((resolve, reject) => {
-    sftp.fastGet(remotePath, localPath, err => (err ? reject(err) : resolve()))
+    const step = onProgress ? (transferred: number, _chunk: number, total: number) => onProgress(transferred, total) : undefined
+    sftp.fastGet(remotePath, localPath, { step }, err => (err ? reject(err) : resolve()))
   }))
 }
 

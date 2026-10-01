@@ -3,6 +3,7 @@ import os from 'os'
 import path from 'path'
 import { shell } from 'electron'
 import { SftpEntry } from '../shared/types'
+import { nextFreeName } from './unique-name'
 
 /**
  * The local side of a file pane. Mirrors the SFTP operations in ssh-manager so
@@ -116,23 +117,14 @@ export async function localOpen(p: string): Promise<void> {
   if (error) throw new Error(error)
 }
 
-/**
- * `report.txt` beside an existing `report.txt` becomes `report (2).txt`, and a
- * folder keeps its whole name — `my.backup` must not turn into `my (2).backup`.
- */
+/** `report.txt` beside an existing one becomes `report (2).txt`. */
 export function localUniqueName(dir: string, name: string): string {
   const base = native(dir)
-  if (!fs.existsSync(path.join(base, name))) return name
-
-  const isDir = localIsDirectory(path.join(base, name))
-  const ext = isDir ? '' : path.extname(name)
-  const stem = name.slice(0, name.length - ext.length)
-
-  for (let i = 2; i < 1000; i++) {
-    const candidate = `${stem} (${i})${ext}`
-    if (!fs.existsSync(path.join(base, candidate))) return candidate
-  }
-  return `${stem} (${Date.now()})${ext}`
+  return nextFreeName(
+    name,
+    localIsDirectory(path.join(base, name)),
+    candidate => fs.existsSync(path.join(base, candidate))
+  )
 }
 
 // ---- Local → local copy (files dropped from the OS onto a local pane) ----

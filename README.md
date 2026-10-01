@@ -74,8 +74,17 @@ drop things into.
 ### Nothing is fetched until you drop it
 
 Dragging out of an SFTP pane transfers nothing. The drag carries only a description of what you picked
-up — drop it on a **local folder pane** and *that* is the moment the download starts, straight into
-that folder, with progress and a conflict prompt. Let go somewhere else and not a byte has moved.
+up, and where it lands decides what happens:
+
+| Dropped on | What happens |
+|---|---|
+| A **local folder pane** | Downloads into that folder |
+| **Another server's** SFTP pane | Copies there, relayed through this machine — the source's bytes are piped straight into the destination without touching your disk |
+| Another folder on the **same server** | The same relay. SFTP has no way to ask a host to copy for you, so it still comes through here |
+
+Either way it starts at the drop, with progress and a conflict prompt. Let go somewhere else and not a
+byte has moved. Dropping entries back into the folder they came from, or a folder inside its own tree,
+is refused rather than left to overwrite itself.
 
 Dropping onto the desktop or a file manager cannot be lazy in quite the same way: the OS only accepts
 files that already exist on disk, and it never tells an application where a drop landed. So OwnSSH
@@ -183,7 +192,9 @@ npm run dist
 ```
 
 The packaged app lands in `release/`. On Windows you can also just run **`build.bat`** — it installs
-dependencies if needed, builds, packages, and works without administrator rights.
+dependencies if needed, builds, packages, and works without administrator rights. On macOS,
+**`./build.sh`** does the same; `./build.sh --install` also swaps the fresh build into
+`/Applications`, so a Dock icon pointing there launches the new version.
 
 <details>
 <summary>If packaging fails on Windows while unpacking <code>winCodeSign</code></summary>
@@ -253,7 +264,8 @@ src/
     ssh-pool.ts            pooled SFTP connections (withSftp)
     ssh-manager.ts         terminal shell sessions + SFTP operations over the pool
     file-watcher.ts        open a remote file → watch it → push it back
-    sftp-transfer.ts       recursive downloads: walk the tree, then move it
+    sftp-transfer.ts       recursive transfers: walk the tree, then move it
+    unique-name.ts         the "keep both" naming rule, shared by both sides
     drag-stage.ts          copies staged for a drag that leaves the window
     drop-target.ts         which folder a drop outside the window landed on
     local-fs.ts            the local half of a file pane

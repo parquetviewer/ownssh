@@ -26,7 +26,8 @@ export function getTempDir(): string {
 export async function openRemoteFile(
   server: ServerConfig,
   remotePath: string,
-  win: BrowserWindow
+  win: BrowserWindow,
+  onProgress?: (transferred: number, total: number) => void
 ): Promise<{ localPath: string }> {
   const filename = path.basename(remotePath)
   const safeServer = server.host.replace(/[^a-z0-9]/gi, '_')
@@ -34,7 +35,7 @@ export async function openRemoteFile(
   fs.mkdirSync(dir, { recursive: true })
   const localPath = path.join(dir, filename)
 
-  await sftpDownload(server, remotePath, localPath)
+  await sftpDownload(server, remotePath, localPath, onProgress)
 
   const lastMtime = fs.statSync(localPath).mtimeMs
 

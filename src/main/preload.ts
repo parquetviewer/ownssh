@@ -72,6 +72,10 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.invoke('sftp:download', server, targets, transferId),
   sftpDownloadTo: (server: ServerConfig, targets: TransferTarget[], destDir: string, policy: ConflictPolicy, transferId: string): Promise<TransferResult> =>
     ipcRenderer.invoke('sftp:downloadTo', server, targets, destDir, policy, transferId),
+  sftpConflicts: (server: ServerConfig, dir: string, names: string[]): Promise<string[]> =>
+    ipcRenderer.invoke('sftp:conflicts', server, dir, names),
+  sftpCopyRemote: (sourceServer: ServerConfig, targets: TransferTarget[], targetServer: ServerConfig, destDir: string, policy: ConflictPolicy, transferId: string): Promise<TransferResult> =>
+    ipcRenderer.invoke('sftp:copyRemote', sourceServer, targets, targetServer, destDir, policy, transferId),
   sftpUpload: (server: ServerConfig, remotePath: string): Promise<void> =>
     ipcRenderer.invoke('sftp:upload', server, remotePath),
   sftpMkdir: (server: ServerConfig, remotePath: string): Promise<void> =>
@@ -82,8 +86,8 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.invoke('sftp:rename', server, oldPath, newPath),
 
   // File open/watch/upload
-  fileOpen: (server: ServerConfig, remotePath: string): Promise<{ localPath: string }> =>
-    ipcRenderer.invoke('file:open', server, remotePath),
+  fileOpen: (server: ServerConfig, remotePath: string, transferId?: string): Promise<{ localPath: string }> =>
+    ipcRenderer.invoke('file:open', server, remotePath, transferId),
   fileUploadAtomic: (server: ServerConfig, localPath: string, remotePath: string): Promise<void> =>
     ipcRenderer.invoke('file:uploadAtomic', server, localPath, remotePath),
   fileStopWatch: (localPath: string): Promise<void> =>

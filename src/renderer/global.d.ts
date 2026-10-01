@@ -45,12 +45,17 @@ declare global {
       sftpDownload(server: ServerConfig, targets: TransferTarget[], transferId: string): Promise<TransferResult>
       /** The destination is already known — a drop onto a local pane. */
       sftpDownloadTo(server: ServerConfig, targets: TransferTarget[], destDir: string, policy: ConflictPolicy, transferId: string): Promise<TransferResult>
+      /** Which of `names` are already in that directory on the server. */
+      sftpConflicts(server: ServerConfig, dir: string, names: string[]): Promise<string[]>
+      /** Server to server, relayed through this machine. */
+      sftpCopyRemote(sourceServer: ServerConfig, targets: TransferTarget[], targetServer: ServerConfig, destDir: string, policy: ConflictPolicy, transferId: string): Promise<TransferResult>
       sftpUpload(server: ServerConfig, remotePath: string): Promise<void>
       sftpMkdir(server: ServerConfig, remotePath: string): Promise<void>
       sftpDelete(server: ServerConfig, remotePath: string): Promise<void>
       sftpRename(server: ServerConfig, oldPath: string, newPath: string): Promise<void>
 
-      fileOpen(server: ServerConfig, remotePath: string): Promise<{ localPath: string }>
+      /** Fetches, opens and watches a copy; with a transferId the fetch reports on onTransferProgress. */
+      fileOpen(server: ServerConfig, remotePath: string, transferId?: string): Promise<{ localPath: string }>
       fileUploadAtomic(server: ServerConfig, localPath: string, remotePath: string): Promise<void>
       fileStopWatch(localPath: string): Promise<void>
       onFileChanged(cb: (localPath: string, remotePath: string, server: ServerConfig) => void): () => void
