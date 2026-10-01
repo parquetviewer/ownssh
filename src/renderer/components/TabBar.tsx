@@ -27,6 +27,8 @@ interface Props {
   servers: ServerConfig[]
   isActivePane: boolean
   onSetActive: (tabId: string) => void
+  /** A tab let go over this strip, to land at `index` — from this pane or another. */
+  onDropTab: (tabId: string, fromPane: string, index: number) => void
   onClose: (tabId: string) => void
   onSplitH: () => void
   onSplitV: () => void
@@ -39,23 +41,71 @@ interface Props {
 
 export default function TabBar({
   paneId, tabs, activeTabId, servers, isActivePane,
-  onSetActive, onClose, onSplitH, onSplitV, onClosePane, onOpenCompanion, onOpenLocal,
+  onSetActive, onDropTab, onClose, onSplitH, onSplitV, onClosePane, onOpenCompanion, onOpenLocal,
 }: Props) {
   const [ctxMenu, setCtxMenu] = useState<TabContextMenu | null>(null)
+  // Where a dragged tab would land: before the tab at this index, or after the
+  // last one when it equals tabs.length. Null while nothing is dragged over.
+  const [dropIndex, setDropIndex] = useState<number | null>(null)
 
   const closeCtx = () => setCtxMenu(null)
+
+  const isTabDrag = (e: React.DragEvent) => e.dataTransfer.types.includes('tab-id')
+
+  /** Over a tab: its left half means "before it", its right half "after it". */
+  const handleTabDragOver = (e: React.DragEvent<HTMLDivElement>, index: number) => {
+    if (!isTabDrag(e)) return
+    e.preventDefault()
+    e.stopPropagation()
+    e.dataTransfer.dropEffect = 'move'
+    const rect = e.currentTarget.getBoundingClientRect()
+    setDropIndex(e.clientX > rect.left + rect.width / 2 ? index + 1 : index)
+  }
+
+  /** The empty stretch past the last tab puts it at the end. */
+  const handleStripDragOver = (e: React.DragEvent) => {
+    if (!isTabDrag(e)) return
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'move'
+    setDropIndex(tabs.length)
+  }
+
+  const handleStripDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node)) setDropIndex(null)
+  }
+
+  // The strip settles the drop itself and keeps it from reaching the pane,
+  // which would otherwise move the tab a second time — to the end.
+  const handleStripDrop = (e: React.DragEvent) => {
+    if (!isTabDrag(e)) return
+    e.preventDefault()
+    e.stopPropagation()
+    const index = dropIndex ?? tabs.length
+    setDropIndex(null)
+    const tabId = e.dataTransfer.getData('tab-id')
+    const fromPane = e.dataTransfer.getData('pane-id')
+    if (tabId && fromPane) onDropTab(tabId, fromPane, index)
+  }
 
   return (
     <>
       <div className={`tab-bar${isActivePane ? ' pane-active' : ''}`}>
-        <div style={{ display: 'flex', flex: 1, overflow: 'hidden', height: '100%' }}>
-          {tabs.map(tab => {
+        <div
+          style={{ display: 'flex', flex: 1, overflow: 'hidden', height: '100%' }}
+          onDragOver={handleStripDragOver}
+          onDragLeave={handleStripDragLeave}
+          onDrop={handleStripDrop}
+        >
+          {tabs.map((tab, index) => {
             const server = servers.find(s => s.id === tab.serverId)
             const isActive = tab.id === activeTabId
+            const marker = dropIndex === index ? ' drop-before'
+              : dropIndex === tabs.length && index === tabs.length - 1 ? ' drop-after'
+              : ''
             return (
               <div
                 key={tab.id}
-                className={`tab${isActive ? ' active' : ''}`}
+                className={`tab${isActive ? ' active' : ''}${marker}`}
                 style={{
                   '--tab-color': tab.type === 'local'
                     ? 'var(--text-mid)'
@@ -67,6 +117,8 @@ export default function TabBar({
                   e.dataTransfer.setData('pane-id', paneId)
                   e.dataTransfer.effectAllowed = 'move'
                 }}
+                onDragOver={e => handleTabDragOver(e, index)}
+                onDragEnd={() => setDropIndex(null)}
                 onClick={() => onSetActive(tab.id)}
                 onContextMenu={e => {
                   e.preventDefault()

@@ -14,7 +14,8 @@ interface Props {
   onSetRatio: (splitId: string, ratio: number) => void
   onCloseTab: (paneId: string, tabId: string) => void
   onSetActiveTab: (paneId: string, tabId: string) => void
-  onMoveTab: (tabId: string, fromPane: string, toPane: string) => void
+  /** `toIndex` places the tab among the target's tabs; without it, it goes last. */
+  onMoveTab: (tabId: string, fromPane: string, toPane: string, toIndex?: number) => void
   onDropServer: (paneId: string, serverId: string, type: 'terminal' | 'sftp') => void
   onOpenCompanion: (paneId: string, serverId: string, type: 'terminal' | 'sftp', split: 'here' | 'h' | 'v') => void
   /** Opens a folder from this machine, here or in a fresh split. */
@@ -176,6 +177,7 @@ function LeafView({ node, servers, activePaneId, onSetActivePane, onSplitPane, o
         servers={servers}
         isActivePane={isActive}
         onSetActive={tabId => onSetActiveTab(node.id, tabId)}
+        onDropTab={(tabId, fromPane, index) => onMoveTab(tabId, fromPane, node.id, index)}
         onClose={tabId => onCloseTab(node.id, tabId)}
         onSplitH={() => onSplitPane(node.id, 'h')}
         onSplitV={() => onSplitPane(node.id, 'v')}

@@ -358,6 +358,11 @@ input:focus, select:focus {
 }
 .tab.active::after { background: var(--tab-color, var(--accent)); box-shadow: 0 0 12px var(--tab-color, var(--accent)); }
 
+/* Where a dragged tab would land. An inset shadow rather than ::before/::after —
+   ::after already draws the active tab's underline. */
+.tab.drop-before { box-shadow: inset 2px 0 0 var(--accent); }
+.tab.drop-after { box-shadow: inset -2px 0 0 var(--accent); }
+
 .tab-dot {
   width: 6px;
   height: 6px;

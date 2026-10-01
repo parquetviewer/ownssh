@@ -171,30 +171,48 @@ export function usePaneStore() {
     setActivePaneId(paneId)
   }, [])
 
-  const moveTab = useCallback((tabId: string, fromPaneId: string, toPaneId: string) => {
-    let movedTab: Tab | null = null
+  /**
+   * Moves a tab to `toIndex` in the target pane, or to its end. The index is
+   * counted in the target's list as it stands during the drag — with the tab
+   * still in its old place — because that is the list the pointer was over.
+   * The same pane on both ends is a reorder.
+   */
+  const moveTab = useCallback((tabId: string, fromPaneId: string, toPaneId: string, toIndex?: number) => {
     setRoot(prev => {
-      let tree = mapTree(prev, n => {
+      const from = findLeaf(prev, fromPaneId)
+      const tab = from?.tabs.find(t => t.id === tabId)
+      if (!from || !tab) return prev
+      const fromIdx = from.tabs.indexOf(tab)
+
+      if (fromPaneId === toPaneId) {
+        let at = toIndex ?? from.tabs.length
+        // Taking the tab out shifts everything after it one to the left
+        if (fromIdx < at) at -= 1
+        if (at === fromIdx) return prev
+        return mapTree(prev, n => {
+          if (n.type !== 'leaf' || n.id !== fromPaneId) return n
+          const tabs = n.tabs.filter(t => t.id !== tabId)
+          tabs.splice(at, 0, tab)
+          return { ...n, tabs, activeTabId: tab.id }
+        })
+      }
+
+      const without = mapTree(prev, n => {
         if (n.type !== 'leaf' || n.id !== fromPaneId) return n
-        const tab = n.tabs.find(t => t.id === tabId)
-        if (!tab) return n
-        movedTab = tab
         const tabs = n.tabs.filter(t => t.id !== tabId)
-        const idx = n.tabs.findIndex(t => t.id === tabId)
         return {
           ...n, tabs,
           activeTabId: n.activeTabId === tabId
-            ? (tabs[idx] ?? tabs[idx - 1])?.id ?? null
+            ? (tabs[fromIdx] ?? tabs[fromIdx - 1])?.id ?? null
             : n.activeTabId,
         }
       })
-      if (!movedTab) return prev
-      const tab = movedTab
-      tree = mapTree(tree, n => {
+      return mapTree(without, n => {
         if (n.type !== 'leaf' || n.id !== toPaneId) return n
-        return { ...n, tabs: [...n.tabs, tab], activeTabId: tab.id }
+        const tabs = [...n.tabs]
+        tabs.splice(toIndex ?? tabs.length, 0, tab)
+        return { ...n, tabs, activeTabId: tab.id }
       })
-      return tree
     })
     setActivePaneId(toPaneId)
   }, [])
