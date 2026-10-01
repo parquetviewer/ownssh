@@ -6,6 +6,7 @@ import ElectronStore from 'electron-store'
 import { ServerConfig } from '../shared/types'
 import { generateRootKey, generateDeviceId, deriveKey, seal, open } from './vault-crypto'
 import { Records, LocalSecrets, recordsFromServers, secretsFromServers } from './sync-model'
+import { writeFileDurable } from './durable-file'
 
 // Encrypted storage for everything secret the app keeps: server credentials
 // today, sync state later.
@@ -17,6 +18,8 @@ import { Records, LocalSecrets, recordsFromServers, secretsFromServers } from '.
 // than being a per-file secret.
 
 const VAULT_FILE = 'vault.bin'
+/** The vault as it was before the last write — read when vault.bin cannot be. */
+const VAULT_BACKUP_FILE = 'vault.bin.bak'
 const ROOT_KEY_FILE = 'root-key.bin'
 const DEVICE_FILE = 'device.json'
 const LEGACY_ENCRYPTION_KEY = 'ownssh-secret-key-v1'
@@ -87,12 +90,6 @@ function userFile(name: string): string {
   return path.join(app.getPath('userData'), name)
 }
 
-function writeFileAtomic(file: string, data: Buffer | string): void {
-  const tmp = file + '.tmp'
-  fs.writeFileSync(tmp, data)
-  fs.renameSync(tmp, file)
-}
-
 /** Moves a file we cannot read aside instead of destroying it. */
 function setAside(file: string, reason: string): void {
   const kept = `${file}.unreadable-${Date.now()}`
@@ -134,7 +131,7 @@ function loadRootKey(): Buffer {
   }
 
   const key = generateRootKey()
-  writeFileAtomic(file, safeStorage.encryptString(key.toString('base64')))
+  writeFileDurable(file, safeStorage.encryptString(key.toString('base64')))
   rootKey = key
   return rootKey
 }
@@ -155,7 +152,7 @@ export function getIdentity(): DeviceIdentity {
       createdAt: Date.now(),
       seq: 0,
     }
-    writeFileAtomic(file, JSON.stringify(identity, null, 2))
+    writeFileDurable(file, JSON.stringify(identity, null, 2))
   }
 
   return identity
@@ -163,13 +160,12 @@ export function getIdentity(): DeviceIdentity {
 
 function saveIdentity(next: DeviceIdentity): void {
   identity = next
-  writeFileAtomic(userFile(DEVICE_FILE), JSON.stringify(next, null, 2))
+  writeFileDurable(userFile(DEVICE_FILE), JSON.stringify(next, null, 2))
 }
 
 // --- Vault ---
 
-function decryptVaultFile(): VaultData | null {
-  const file = userFile(VAULT_FILE)
+function decryptVaultFile(file = userFile(VAULT_FILE)): VaultData | null {
   if (!fs.existsSync(file)) return null
   const key = deriveKey(loadRootKey(), VAULT_KEY_INFO)
   const { plaintext } = open(key, fs.readFileSync(file))
@@ -177,15 +173,30 @@ function decryptVaultFile(): VaultData | null {
   return upgrade(parsed, getIdentity().deviceId)
 }
 
-/** Never throws: an unreadable vault must not stop the app from starting. */
+/**
+ * Never throws: an unreadable vault must not stop the app from starting.
+ * Falls back to the copy kept from the write before, so one damaged write —
+ * a crash before the disk caught up — costs at most the last change.
+ */
 function tryDecryptVaultFile(): VaultData | null {
   try {
-    return decryptVaultFile()
+    const data = decryptVaultFile()
+    if (data) return data
   } catch (err) {
     console.error('[vault] vault file could not be decrypted', err)
     unreadableVault = true
-    return null
   }
+
+  try {
+    const data = decryptVaultFile(userFile(VAULT_BACKUP_FILE))
+    if (data) {
+      console.warn('[vault] vault.bin unusable, loaded the backup copy instead')
+      return data
+    }
+  } catch (err) {
+    console.error('[vault] backup copy could not be decrypted either', err)
+  }
+  return null
 }
 
 export function getVault(): VaultData {
@@ -205,11 +216,15 @@ export function setVault(data: VaultData): void {
   const id = getIdentity()
   const next = { ...id, seq: id.seq + 1 }
 
-  // Do not overwrite ciphertext we failed to open — the key may come back
+  const file = userFile(VAULT_FILE)
   if (unreadableVault) {
-    const file = userFile(VAULT_FILE)
+    // Do not overwrite ciphertext we failed to open — the key may come back.
+    // Nor does it become the backup: that one has to be a copy that opens.
     if (fs.existsSync(file)) setAside(file, 'vault was not readable')
     unreadableVault = false
+  } else if (fs.existsSync(file)) {
+    // Opened fine or written by us — keep it as the fallback for this write
+    writeFileDurable(userFile(VAULT_BACKUP_FILE), fs.readFileSync(file))
   }
 
   const key = deriveKey(loadRootKey(), VAULT_KEY_INFO)
@@ -219,7 +234,7 @@ export function setVault(data: VaultData): void {
     writtenAt: Date.now(),
   })
 
-  writeFileAtomic(userFile(VAULT_FILE), container)
+  writeFileDurable(file, container)
   saveIdentity(next)
   cache = data
 }
@@ -295,7 +310,7 @@ export function adoptRootKey(base64Key: string): { servers: number; replacedKey:
   if (!safeStorage.isEncryptionAvailable()) {
     throw new Error('OS-backed encryption is unavailable, refusing to store the key unprotected')
   }
-  writeFileAtomic(userFile(ROOT_KEY_FILE), safeStorage.encryptString(incoming.toString('base64')))
+  writeFileDurable(userFile(ROOT_KEY_FILE), safeStorage.encryptString(incoming.toString('base64')))
   rootKey = incoming
 
   setVault(existing) // re-seal under the adopted key

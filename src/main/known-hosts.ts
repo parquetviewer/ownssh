@@ -4,6 +4,7 @@ import fs from 'fs'
 import path from 'path'
 import { HostVerifier } from 'ssh2'
 import { ServerConfig, HostKeyRequest } from '../shared/types'
+import { writeFileDurable } from './durable-file'
 
 // Trust-on-first-use host key store, modelled on OpenSSH known_hosts.
 // The user is asked once per host; a changed key blocks the connection until
@@ -47,10 +48,7 @@ function load(): Record<string, KnownHost> {
 
 function persist(hosts: Record<string, KnownHost>): void {
   cache = hosts
-  const file = storePath()
-  const tmp = file + '.tmp'
-  fs.writeFileSync(tmp, JSON.stringify(hosts, null, 2))
-  fs.renameSync(tmp, file)
+  writeFileDurable(storePath(), JSON.stringify(hosts, null, 2))
 }
 
 function hostId(host: string, port: number): string {
