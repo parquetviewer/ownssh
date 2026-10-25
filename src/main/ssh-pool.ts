@@ -43,7 +43,7 @@ function openSftp(client: Client): Promise<SFTPWrapper> {
 function createSlot(server: ServerConfig, key: string): Slot {
   const slot: Slot = {
     promise: (async () => {
-      const client = await connect(server)
+      const { client } = await connect(server)
       let sftp: SFTPWrapper
       try {
         sftp = await openSftp(client)

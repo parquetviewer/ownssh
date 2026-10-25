@@ -51,6 +51,8 @@ export interface SshConnectResult {
   authError?: boolean
   /** The host key was rejected or unverified — retrying with a password will not help. */
   hostKeyError?: boolean
+  /** Local proxy the connection went through ("127.0.0.1:2080"), or null for direct. */
+  proxy?: string | null
 }
 
 /** Sent to the renderer when a host key needs the user's decision. */

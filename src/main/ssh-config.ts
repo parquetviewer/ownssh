@@ -1,9 +1,11 @@
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
+import { Socket } from 'net'
 import { Client, ConnectConfig } from 'ssh2'
 import { ServerConfig } from '../shared/types'
 import { makeHostVerifier } from './known-hosts'
+import { openRoute } from './proxy'
 
 // Single source of truth for how a ServerConfig turns into an ssh2 connection.
 // Everything that opens a connection goes through here — do not hand-roll
@@ -49,13 +51,35 @@ export function isHostKeyError(message: string): boolean {
   return /host (key )?verification|hostkey|host key/i.test(message)
 }
 
-/** Connects a fresh client. Rejects if the handshake or auth fails. */
-export function connect(server: ServerConfig): Promise<Client> {
+export interface Connection {
+  client: Client
+  /** Proxy the connection went through, or null when it went directly. */
+  proxy: string | null
+}
+
+/**
+ * Connects a fresh client, through the local proxy when one is running.
+ * Rejects if the proxy, the handshake or auth fails.
+ */
+export async function connect(server: ServerConfig): Promise<Connection> {
+  const route = await openRoute(server.host, server.port)
+  console.log(`[ssh] ${server.username}@${server.host}:${server.port} — ${route.proxy ? `via proxy ${route.proxy}` : 'direct'}`)
+  try {
+    const client = await handshake(server, route.sock)
+    return { client, proxy: route.proxy }
+  } catch (err) {
+    if (route.proxy && err instanceof Error) err.message += ` (via proxy ${route.proxy})`
+    throw err
+  }
+}
+
+function handshake(server: ServerConfig, sock?: Socket): Promise<Client> {
   return new Promise((resolve, reject) => {
     let client: Client
     try {
       client = new Client()
     } catch (err) {
+      sock?.destroy()
       reject(err)
       return
     }
@@ -84,8 +108,9 @@ export function connect(server: ServerConfig): Promise<Client> {
     })
 
     try {
-      client.connect(buildConnectConfig(server))
+      client.connect({ ...buildConnectConfig(server), sock })
     } catch (err) {
+      sock?.destroy()
       if (!settled) {
         settled = true
         reject(err)

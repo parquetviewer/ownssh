@@ -4,6 +4,7 @@ import { Client, ClientChannel, FileEntry, SFTPWrapper, Stats } from 'ssh2'
 import { ServerConfig, SftpEntry, SshConnectResult, TerminalSize } from '../shared/types'
 import { connect, isAuthError, isHostKeyError } from './ssh-config'
 import { withSftp } from './ssh-pool'
+import { PROXY_LABEL } from './proxy'
 
 interface Session {
   client: Client
@@ -38,7 +39,7 @@ export async function connectSSH(
   if (size) sizes.set(sessionId, size)
 
   try {
-    const client = await connect(server)
+    const { client, proxy } = await connect(server)
 
     const requested = sizes.get(sessionId)
     let shell: ClientChannel
@@ -82,16 +83,22 @@ export async function connectSSH(
       shell.write(`cd '${startDir.replace(/'/g, "'\\''")}' && clear\r`)
     }
 
-    return { success: true }
+    return { success: true, proxy }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
     return {
       success: false,
       error: message,
+      proxy: proxyNamedIn(message),
       authError: isAuthError(message),
       hostKeyError: isHostKeyError(message),
     }
   }
+}
+
+/** A failed connect says in its message whether it went through the proxy. */
+function proxyNamedIn(message: string): string | null {
+  return message.includes(PROXY_LABEL) ? PROXY_LABEL : null
 }
 
 export function connectSSHWithPassword(

@@ -436,6 +436,20 @@ input:focus, select:focus {
   letter-spacing: 0.2px;
 }
 
+.term-route {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+}
+
+.term-route.proxied {
+  color: var(--cyan);
+  border-color: rgba(125, 207, 255, 0.35);
+}
+
 .xterm-container {
   flex: 1;
   overflow: hidden;

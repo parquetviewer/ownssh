@@ -36,6 +36,8 @@ export default function Terminal({ server, sessionId }: Props) {
   const [passwordInput, setPasswordInput] = useState('')
   const [retrying, setRetrying] = useState(false)
   const [size, setSize] = useState<TerminalSize | null>(null)
+  // Proxy the connection went through; null = direct, undefined = not known yet.
+  const [proxy, setProxy] = useState<string | null | undefined>(undefined)
 
   useEffect(() => {
     const term = new XTerm({
@@ -168,6 +170,7 @@ export default function Terminal({ server, sessionId }: Props) {
 
       const result = await window.api.sshConnect(server, sessionId, size ?? undefined)
       if (disposed) return
+      setProxy(result.proxy ?? null)
 
       if (result.success) {
         setStatus('connected')
@@ -207,6 +210,7 @@ export default function Terminal({ server, sessionId }: Props) {
     const dims = fitRef.current?.proposeDimensions()
     const size = dims ? { cols: dims.cols, rows: dims.rows } : undefined
     const result = await window.api.sshConnectWithPassword(server, passwordInput, sessionId, size)
+    setProxy(result.proxy ?? null)
     if (result.success) {
       setStatus('connected')
       setPasswordInput('')
@@ -230,6 +234,14 @@ export default function Terminal({ server, sessionId }: Props) {
         <span className="term-target">{server.username}@{server.host}:{server.port}</span>
         {status === 'error' && <span style={{ color: 'var(--red)' }}>— {errorMsg}</span>}
         {status === 'disconnected' && <span>— disconnected</span>}
+        {proxy !== undefined && (
+          <span
+            className={`term-route ${proxy ? 'proxied' : 'direct'}`}
+            title={proxy ? `Connected through the local proxy ${proxy}` : 'No local proxy running — connected directly'}
+          >
+            {proxy ? `via proxy ${proxy}` : 'direct, no proxy'}
+          </span>
+        )}
         {size && (
           <span style={{ marginLeft: 'auto', fontFamily: 'var(--font-mono)', fontSize: 10.5, opacity: 0.75 }}>
             {size.cols}×{size.rows}
