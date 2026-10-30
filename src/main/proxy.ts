@@ -11,7 +11,7 @@ import net from 'net'
 // they want taken.
 
 export const PROXY_HOST = '127.0.0.1'
-export const PROXY_PORT = 2080
+export const PROXY_PORT = 2081
 export const PROXY_LABEL = `${PROXY_HOST}:${PROXY_PORT}`
 
 const PROBE_TIMEOUT_MS = 1000
