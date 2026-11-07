@@ -1,0 +1,60 @@
+[package]
+name = "ownssh"
+version = "1.0.0"
+edition = "2024"
+description = "Cross-platform SSH/SFTP client with tabbed splits and an end-to-end encrypted, self-hosted server vault (native Rust rewrite)"
+license = "MIT"
+authors = ["numberqq"]
+
+[lib]
+name = "ownssh"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ownssh"
+path = "src/main.rs"
+
+[dependencies]
+# GUI
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "clipboard"] }
+rfd = "0.17"
+arboard = "3"
+open = "5"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+alacritty_terminal = "0.26"
+
+# SSH / SFTP
+russh = { version = "0.65", default-features = false, features = ["ring", "flate2", "rsa"] }
+russh-sftp = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "fs", "macros"] }
+
+# Vault
+aes-gcm = "0.11"
+hkdf = "0.13"
+sha2 = "0.11"
+rand = "0.10"
+base64 = "0.23"
+hex = "0.4"
+keyring = "4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Misc
+directories = "6"
+anyhow = "1"
+thiserror = "2"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

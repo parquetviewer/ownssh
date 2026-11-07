@@ -1,0 +1,1509 @@
+//! One file pane, two filesystems. Everything the view does that is not about
+//! pixels goes through `Fs`, so the same component drives an SFTP directory on a
+//! server and a folder on this machine.
+
+use super::theme::*;
+use crate::core::Core;
+use crate::file_watcher::upload_file_atomic;
+use crate::local_fs::{self, ProgressFn};
+use crate::sftp::{join_remote, remote_dirname};
+use crate::transfer;
+use crate::types::{
+    ConflictPolicy, FileEntry, Progress, ServerConfig, TransferResult, TransferTarget, is_never_transferred,
+    never_transferred_note,
+};
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, DragAndDrop, FontId, Key, Layout, PointerButton, Pos2, Rect, RichText,
+    Sense, Stroke, StrokeKind, Vec2,
+};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+/// How long a running row may say nothing before it is offered a ✕. Generous on
+/// purpose: one enormous file only reports on the whole percent, so a slow link
+/// can genuinely be quiet for a while — and the ✕ only hides a row, so offering
+/// it to a transfer that turns out to be alive costs nothing.
+const STALL: Duration = Duration::from_secs(30);
+
+static NEXT_UID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+pub enum Backend {
+    Remote(ServerConfig),
+    Local { start: Option<String> },
+}
+
+/// What is being dragged between panes. The payload cannot travel as text: a pane
+/// has to know what is coming while the pointer is still moving over it.
+#[derive(Clone)]
+pub struct PaneDrag {
+    /// The pane the drag started from — dropping onto itself is a no-op.
+    pub origin: u64,
+    pub origin_dir: String,
+    /// The server behind a remote source, None for a local one.
+    pub server: Option<ServerConfig>,
+    pub targets: Vec<TransferTarget>,
+}
+
+/// Backend operations, uniform across the two sides.
+#[derive(Clone)]
+struct Fs {
+    core: Arc<Core>,
+    backend: Backend,
+}
+
+impl Fs {
+    fn is_local(&self) -> bool {
+        matches!(self.backend, Backend::Local { .. })
+    }
+
+    fn join(&self, dir: &str, name: &str) -> String {
+        if self.is_local() { local_fs::join_local(dir, name) } else { join_remote(dir, name) }
+    }
+
+    fn parent(&self, dir: &str) -> Option<String> {
+        if self.is_local() {
+            local_fs::parent_local(dir)
+        } else if dir == "/" || dir.is_empty() {
+            None
+        } else {
+            Some(remote_dirname(dir.trim_end_matches('/')))
+        }
+    }
+
+    async fn home(&self) -> anyhow::Result<String> {
+        match &self.backend {
+            Backend::Remote(s) => self.core.pool.home_dir(s).await,
+            Backend::Local { start } => Ok(start.clone().unwrap_or_else(local_fs::home_dir)),
+        }
+    }
+
+    async fn list(&self, dir: &str) -> anyhow::Result<Vec<FileEntry>> {
+        match &self.backend {
+            Backend::Remote(s) => self.core.pool.list(s, dir).await,
+            Backend::Local { .. } => {
+                let dir = dir.to_string();
+                tokio::task::spawn_blocking(move || local_fs::list(&dir)).await?
+            }
+        }
+    }
+
+    async fn mkdir(&self, path: &str) -> anyhow::Result<()> {
+        match &self.backend {
+            Backend::Remote(s) => self.core.pool.mkdir(s, path).await,
+            Backend::Local { .. } => local_fs::mkdir(path),
+        }
+    }
+
+    async fn remove(&self, path: &str) -> anyhow::Result<()> {
+        match &self.backend {
+            Backend::Remote(s) => self.core.pool.delete(s, path).await,
+            Backend::Local { .. } => {
+                let path = path.to_string();
+                tokio::task::spawn_blocking(move || local_fs::delete(&path)).await?
+            }
+        }
+    }
+
+    async fn rename(&self, from: &str, to: &str) -> anyhow::Result<()> {
+        match &self.backend {
+            Backend::Remote(s) => self.core.pool.rename(s, from, to).await,
+            Backend::Local { .. } => local_fs::rename(from, to),
+        }
+    }
+}
+
+fn format_size(bytes: u64) -> String {
+    const K: f64 = 1024.0;
+    let b = bytes as f64;
+    if b < K {
+        format!("{bytes} B")
+    } else if b < K * K {
+        format!("{:.1} KB", b / K)
+    } else if b < K * K * K {
+        format!("{:.1} MB", b / K / K)
+    } else {
+        format!("{:.1} GB", b / K / K / K)
+    }
+}
+
+fn format_date(ts: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+fn base_name(p: &str) -> String {
+    p.trim_end_matches('/').rsplit('/').next().unwrap_or(p).to_string()
+}
+
+fn error_text(e: &anyhow::Error) -> String {
+    format!("{e:#}")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortCol {
+    Name,
+    Size,
+    Mtime,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    Up,
+    Down,
+    Across,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Running,
+    Done,
+    Skipped,
+    Error,
+}
+
+struct Transfer {
+    id: u64,
+    direction: Direction,
+    label: String,
+    detail: Option<String>,
+    progress: Progress,
+    status: Status,
+    error: Option<String>,
+    updated: Instant,
+    finished: Option<Instant>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    Policy(ConflictPolicy),
+    Cancel,
+}
+
+struct ConflictPrompt {
+    conflicting: Vec<String>,
+    total: usize,
+    /// Only a destination this app names itself can rename around a clash.
+    keep_both: bool,
+    then: Box<dyn FnOnce(&mut FilePane, Choice)>,
+}
+
+struct Notice {
+    local_path: PathBuf,
+    remote_path: String,
+    server: ServerConfig,
+    uploading: bool,
+}
+
+enum Msg {
+    Listed { epoch: u64, path: String, result: Result<Vec<FileEntry>, String> },
+    Home(String),
+    OpDone { refresh: Option<String>, error: Option<String> },
+    Progress(u64, Progress),
+    TransferDone(u64, Result<TransferResult, String>),
+    Clashes(u64, Vec<String>),
+    Roots(Vec<String>),
+    PickedSave { remote: String, local: String },
+    PickedDir(Vec<TransferTarget>, String),
+    PickedUploads(Vec<String>),
+    NoticeUploaded(PathBuf, Result<(), String>),
+    Opened(u64, Result<(), String>),
+}
+
+pub struct FilePane {
+    pub uid: u64,
+    core: Arc<Core>,
+    fs: Fs,
+    ctx: egui::Context,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+
+    current: Option<String>,
+    path_input: String,
+    entries: Vec<FileEntry>,
+    loading: bool,
+    error: String,
+    generation: u64,
+
+    selected: BTreeSet<String>,
+    anchor: Option<String>,
+    sort: (SortCol, bool),
+
+    new_dir: Option<String>,
+    rename: Option<(String, String)>,
+    pending_delete: Option<Vec<String>>,
+    deleting: bool,
+
+    transfers: Vec<Transfer>,
+    conflicts: VecDeque<ConflictPrompt>,
+    checks: HashMap<u64, Box<dyn FnOnce(&mut FilePane, Vec<String>)>>,
+    notices: Vec<Notice>,
+    roots: Vec<String>,
+    next_token: u64,
+    /// Where the list was last drawn — the app asks which pane an OS drop landed on.
+    pub last_rect: Rect,
+}
+
+impl FilePane {
+    pub fn new(core: Arc<Core>, backend: Backend, ctx: &egui::Context) -> FilePane {
+        let (tx, rx) = channel();
+        let mut pane = FilePane {
+            uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
+            fs: Fs { core: core.clone(), backend },
+            core,
+            ctx: ctx.clone(),
+            tx,
+            rx,
+            current: None,
+            path_input: String::new(),
+            entries: vec![],
+            loading: true,
+            error: String::new(),
+            generation: 0,
+            selected: BTreeSet::new(),
+            anchor: None,
+            sort: (SortCol::Name, true),
+            new_dir: None,
+            rename: None,
+            pending_delete: None,
+            deleting: false,
+            transfers: vec![],
+            conflicts: VecDeque::new(),
+            checks: HashMap::new(),
+            notices: vec![],
+            roots: vec![],
+            next_token: 1,
+            last_rect: Rect::NOTHING,
+        };
+        pane.start();
+        pane
+    }
+
+    pub fn set_server(&mut self, server: ServerConfig) {
+        if let Backend::Remote(s) = &mut self.fs.backend {
+            *s = server;
+        }
+    }
+
+    pub fn server(&self) -> Option<&ServerConfig> {
+        match &self.fs.backend {
+            Backend::Remote(s) => Some(s),
+            Backend::Local { .. } => None,
+        }
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.fs.is_local()
+    }
+
+    fn spawn<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = Msg> + Send + 'static,
+    {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        self.core.rt.spawn(async move {
+            let msg = fut.await;
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+    }
+
+    fn start(&mut self) {
+        if self.is_local() {
+            let ctx = self.ctx.clone();
+            let tx = self.tx.clone();
+            self.core.rt.spawn_blocking(move || {
+                let _ = tx.send(Msg::Roots(local_fs::roots()));
+                ctx.request_repaint();
+            });
+        }
+        // A server's start directory applies to the SFTP pane as well as the shell
+        if let Some(dir) = self.server().and_then(|s| s.initial_dir()).map(str::to_string) {
+            self.load_dir(dir);
+            return;
+        }
+        let fs = self.fs.clone();
+        self.spawn(async move { Msg::Home(fs.home().await.unwrap_or_else(|_| "/".into())) });
+    }
+
+    pub fn load_dir(&mut self, path: String) {
+        self.loading = true;
+        self.error.clear();
+        self.generation += 1;
+        let epoch = self.generation;
+        let fs = self.fs.clone();
+        self.spawn(async move {
+            let result = fs.list(&path).await.map_err(|e| error_text(&e));
+            Msg::Listed { epoch, path, result }
+        });
+    }
+
+    fn refresh_if_still_here(&mut self, path: &str) {
+        if self.current.as_deref() == Some(path) {
+            self.load_dir(path.to_string());
+        }
+    }
+
+    // ---- Messages from background work ----
+
+    fn drain(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Msg::Listed { epoch, path, result } => {
+                    if epoch != self.generation {
+                        continue; // a newer listing was asked for
+                    }
+                    self.loading = false;
+                    match result {
+                        Ok(entries) => {
+                            self.entries = entries;
+                            self.path_input = path.clone();
+                            self.current = Some(path);
+                            self.selected.clear();
+                            self.anchor = None;
+                        }
+                        Err(e) => self.error = e,
+                    }
+                }
+                Msg::Home(home) => self.load_dir(home),
+                Msg::OpDone { refresh, error } => {
+                    self.deleting = false;
+                    if let Some(e) = error {
+                        self.error = e;
+                    }
+                    if let Some(dir) = refresh {
+                        self.refresh_if_still_here(&dir);
+                    }
+                }
+                Msg::Progress(id, p) => {
+                    if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
+                        t.progress = p;
+                        t.status = Status::Running;
+                        t.updated = Instant::now();
+                    }
+                }
+                Msg::TransferDone(id, result) => self.finish_transfer(id, result),
+                Msg::Clashes(token, names) => {
+                    if let Some(then) = self.checks.remove(&token) {
+                        then(self, names);
+                    }
+                }
+                Msg::Roots(roots) => self.roots = roots,
+                Msg::PickedSave { remote, local } => self.download_single(remote, local),
+                Msg::PickedDir(targets, dir) => self.download_into(targets, dir),
+                Msg::PickedUploads(paths) => self.upload_local_paths(paths),
+                Msg::NoticeUploaded(local, result) => {
+                    if let Some(n) = self.notices.iter_mut().find(|n| n.local_path == local) {
+                        n.uploading = false;
+                    }
+                    match result {
+                        Ok(()) => self.notices.retain(|n| n.local_path != local),
+                        Err(e) => self.error = format!("Could not upload the changes — {e}"),
+                    }
+                }
+                Msg::Opened(id, result) => self.finish_transfer(
+                    id,
+                    result.map(|()| TransferResult { saved: 1, skipped: 0 }),
+                ),
+            }
+        }
+        // Finished rows leave a few seconds after they stop moving
+        let now = Instant::now();
+        self.transfers.retain(|t| match (t.status, t.finished) {
+            (Status::Running | Status::Error, _) => true,
+            (_, Some(at)) => now.duration_since(at) < Duration::from_secs(4),
+            _ => true,
+        });
+        if self.transfers.iter().any(|t| t.finished.is_some()) {
+            self.ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
+    // ---- Transfers ----
+
+    fn begin_transfer(&mut self, direction: Direction, label: String, detail: Option<String>) -> u64 {
+        let id = self.next_token;
+        self.next_token += 1;
+        self.transfers.push(Transfer {
+            id,
+            direction,
+            label,
+            detail,
+            progress: Progress::default(),
+            status: Status::Running,
+            error: None,
+            updated: Instant::now(),
+            finished: None,
+        });
+        id
+    }
+
+    fn progress_fn(&self, id: u64) -> ProgressFn {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let last = std::sync::Mutex::new((Instant::now() - Duration::from_secs(1), 255u8, String::new()));
+        Arc::new(move |p: Progress| {
+            // Throttled: a tree can hold thousands of small files that each want to
+            // announce themselves, so an update goes out only once the whole percent
+            // moves or the previous name has had a moment on screen.
+            let mut l = last.lock().unwrap();
+            let pct = p.percent();
+            if pct == l.1 && (p.current_file == l.2 || l.0.elapsed() < Duration::from_millis(120)) {
+                return;
+            }
+            *l = (Instant::now(), pct, p.current_file.clone());
+            let _ = tx.send(Msg::Progress(id, p));
+            ctx.request_repaint();
+        })
+    }
+
+    fn finish_transfer(&mut self, id: u64, result: Result<TransferResult, String>) {
+        let ok = result.is_ok();
+        let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) else { return };
+        let direction = t.direction;
+        match result {
+            Ok(r) => {
+                // Nothing saved and nothing skipped means the dialog was dismissed
+                if r.saved == 0 && r.skipped == 0 {
+                    self.transfers.retain(|t| t.id != id);
+                    return;
+                }
+                t.progress.transferred = t.progress.total;
+                t.progress.current_file.clear();
+                t.status = if r.saved == 0 { Status::Skipped } else { Status::Done };
+                t.detail = (r.skipped > 0).then(|| format!("{} skipped", r.skipped));
+                t.finished = Some(Instant::now());
+            }
+            Err(e) => {
+                t.status = Status::Error;
+                t.error = Some(e);
+            }
+        }
+        // Whatever arrived or left may have changed what this folder holds
+        if ok && direction != Direction::Down {
+            if let Some(c) = self.current.clone() {
+                self.load_dir(c);
+            }
+        }
+        self.ctx.request_repaint();
+    }
+
+    /// Runs a transfer future with progress reporting and a row on screen.
+    fn run_transfer<F, Fut>(&mut self, direction: Direction, label: String, detail: Option<String>, make: F) -> u64
+    where
+        F: FnOnce(ProgressFn) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<TransferResult>> + Send + 'static,
+    {
+        let id = self.begin_transfer(direction, label, detail);
+        let fut = make(self.progress_fn(id));
+        self.spawn(async move { Msg::TransferDone(id, fut.await.map_err(|e| error_text(&e))) });
+        id
+    }
+
+    /// Asks which of `names` already exist in `dir` on `side`, then continues.
+    fn check_clashes(&mut self, dest: &Backend, dir: String, names: Vec<String>, then: impl FnOnce(&mut FilePane, Vec<String>) + 'static) {
+        let token = self.next_token;
+        self.next_token += 1;
+        self.checks.insert(token, Box::new(then));
+        match dest {
+            Backend::Local { .. } => {
+                let clashes = local_fs::conflicts(&dir, &names);
+                let _ = self.tx.send(Msg::Clashes(token, clashes));
+                self.ctx.request_repaint();
+            }
+            Backend::Remote(server) => {
+                // One listing rather than a stat per name — a selection of thirty would
+                // otherwise be thirty round trips before anything starts moving.
+                let (core, server) = (self.core.clone(), server.clone());
+                self.spawn(async move {
+                    let present: std::collections::HashSet<String> = core
+                        .pool
+                        .list(&server, &dir)
+                        .await
+                        .map(|l| l.into_iter().map(|e| e.name).collect())
+                        .unwrap_or_default();
+                    Msg::Clashes(token, names.into_iter().filter(|n| present.contains(n)).collect())
+                });
+            }
+        }
+    }
+
+    /// Asks once for the whole set, or goes straight ahead with Replace when nothing clashes.
+    fn resolve_conflicts(
+        &mut self,
+        dest: &Backend,
+        dir: String,
+        names: Vec<String>,
+        keep_both: bool,
+        then: impl FnOnce(&mut FilePane, ConflictPolicy) + 'static,
+    ) {
+        let total = names.len();
+        self.check_clashes(dest, dir, names, move |pane, clashes| {
+            if clashes.is_empty() {
+                then(pane, ConflictPolicy::Replace);
+                return;
+            }
+            // Queued: transfers arrive whenever they arrive, so two of them can need
+            // asking at once — a single slot would let the second replace the first.
+            pane.conflicts.push_back(ConflictPrompt {
+                conflicting: clashes,
+                total,
+                keep_both,
+                then: Box::new(move |pane, choice| {
+                    if let Choice::Policy(p) = choice {
+                        then(pane, p);
+                    }
+                }),
+            });
+        });
+    }
+
+    fn selected_targets(&self) -> Vec<TransferTarget> {
+        let Some(cur) = &self.current else { return vec![] };
+        self.sorted()
+            .iter()
+            .filter(|e| self.selected.contains(&e.name))
+            .map(|e| TransferTarget { path: self.fs.join(cur, &e.name), is_directory: e.is_dir })
+            .collect()
+    }
+
+    /// Splits off what is never transferred, so the user hears why before any dialog opens.
+    fn split_refused(targets: Vec<TransferTarget>) -> (Vec<TransferTarget>, Vec<String>) {
+        let (mut moving, mut refused) = (vec![], vec![]);
+        for t in targets {
+            if is_never_transferred(&base_name(&t.path)) {
+                refused.push(base_name(&t.path));
+            } else {
+                moving.push(t);
+            }
+        }
+        (moving, refused)
+    }
+
+    fn download_selected(&mut self) {
+        let Some(server) = self.server().cloned() else { return };
+        let (targets, refused) = Self::split_refused(self.selected_targets());
+        self.error = if refused.is_empty() { String::new() } else { never_transferred_note(&refused) };
+        if targets.is_empty() {
+            return;
+        }
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let _ = server;
+        // A lone file gets Save as, so it can be renamed on the way out. Anything else
+        // — a folder, or a selection — asks once for a destination.
+        if targets.len() == 1 && !targets[0].is_directory {
+            let remote = targets[0].path.clone();
+            let name = base_name(&remote);
+            self.core.rt.spawn(async move {
+                if let Some(file) = rfd::AsyncFileDialog::new().set_file_name(&name).save_file().await {
+                    let _ = tx.send(Msg::PickedSave { remote, local: local_fs::to_display_path(file.path()) });
+                    ctx.request_repaint();
+                }
+            });
+        } else {
+            let title = format!("Save {} item{} to…", targets.len(), if targets.len() > 1 { "s" } else { "" });
+            self.core.rt.spawn(async move {
+                if let Some(dir) = rfd::AsyncFileDialog::new().set_title(&title).pick_folder().await {
+                    let _ = tx.send(Msg::PickedDir(targets, local_fs::to_display_path(dir.path())));
+                    ctx.request_repaint();
+                }
+            });
+        }
+    }
+
+    fn download_single(&mut self, remote: String, local: String) {
+        let Some(server) = self.server().cloned() else { return };
+        let (core, label) = (self.core.clone(), base_name(&remote));
+        self.run_transfer(Direction::Down, label, None, move |progress| async move {
+            transfer::download_single(&core.pool, &server, &remote, &local, progress).await
+        });
+    }
+
+    /// The destination is known; ask about clashes once, then fetch.
+    fn download_into(&mut self, targets: Vec<TransferTarget>, dir: String) {
+        let names: Vec<String> = targets.iter().map(|t| base_name(&t.path)).collect();
+        let dest = Backend::Local { start: None };
+        self.resolve_conflicts(&dest, dir.clone(), names, true, move |pane, policy| {
+            let Some(server) = pane.server().cloned() else { return };
+            pane.download_with_policy(server, targets, dir, policy);
+        });
+    }
+
+    fn download_with_policy(&mut self, server: ServerConfig, targets: Vec<TransferTarget>, dir: String, policy: ConflictPolicy) {
+        let label = if targets.len() == 1 { base_name(&targets[0].path) } else { format!("{} items", targets.len()) };
+        let detail = Some(format!("→ {}", base_name(&dir)));
+        let core = self.core.clone();
+        self.run_transfer(Direction::Down, label, detail, move |progress| async move {
+            transfer::download_to(&core.pool, &server, &targets, &dir, policy, progress).await
+        });
+    }
+
+    fn upload_button(&mut self) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        self.core.rt.spawn(async move {
+            if let Some(files) = rfd::AsyncFileDialog::new().pick_files().await {
+                let paths = files.iter().map(|f| local_fs::to_display_path(f.path())).collect();
+                let _ = tx.send(Msg::PickedUploads(paths));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Files from this machine into the folder this remote pane shows.
+    pub fn upload_local_paths(&mut self, paths: Vec<String>) {
+        let (Some(server), Some(dir)) = (self.server().cloned(), self.current.clone()) else { return };
+        let names: Vec<String> = paths.iter().map(|p| local_fs::base_local(p)).collect();
+        let dest = Backend::Remote(server.clone());
+        self.resolve_conflicts(&dest, dir.clone(), names.clone(), true, move |pane, policy| {
+            pane.upload_with_policy(server, paths, names, dir, policy);
+        });
+    }
+
+    fn upload_with_policy(&mut self, server: ServerConfig, paths: Vec<String>, names: Vec<String>, dir: String, policy: ConflictPolicy) {
+        let core = self.core.clone();
+        let label = if paths.len() == 1 { names[0].clone() } else { format!("{} items", paths.len()) };
+        let detail = Some("Uploading…".to_string());
+        self.run_transfer(Direction::Up, label, detail, move |progress| async move {
+            let (mut kept, mut kept_names, mut skipped) = (vec![], vec![], 0);
+            // One listing decides every name, so two arrivals wanting "(2)" see each other
+            let mut taken: std::collections::HashSet<String> =
+                core.pool.list(&server, &dir).await.map(|l| l.into_iter().map(|e| e.name).collect()).unwrap_or_default();
+            for (path, name) in paths.iter().zip(&names) {
+                let is_dir = local_fs::is_directory(path);
+                let mut final_name = name.clone();
+                if taken.contains(name) {
+                    match policy {
+                        ConflictPolicy::Skip => {
+                            skipped += 1;
+                            continue;
+                        }
+                        ConflictPolicy::KeepBoth => {
+                            final_name = crate::unique_name::next_free_name(name, is_dir, |c| taken.contains(c));
+                        }
+                        ConflictPolicy::Replace => {}
+                    }
+                }
+                taken.insert(final_name.clone());
+                kept.push(path.clone());
+                kept_names.push(final_name);
+            }
+            if kept.is_empty() {
+                return Ok(TransferResult { saved: 0, skipped });
+            }
+            transfer::upload_paths(&core.pool, &server, &kept, &kept_names, &dir, progress).await?;
+            Ok(TransferResult { saved: kept.len(), skipped })
+        });
+    }
+
+    /// OS files dropped onto this pane.
+    pub fn os_drop(&mut self, paths: Vec<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        match self.fs.backend.clone() {
+            Backend::Remote(_) => self.upload_local_paths(paths),
+            Backend::Local { .. } => {
+                let Some(dir) = self.current.clone() else { return };
+                let names: Vec<String> = paths.iter().map(|p| local_fs::base_local(p)).collect();
+                let dest = self.fs.backend.clone();
+                self.resolve_conflicts(&dest, dir.clone(), names, true, move |pane, policy| {
+                    let label = if paths.len() == 1 { base_name(&paths[0]) } else { format!("{} items", paths.len()) };
+                    pane.run_transfer(Direction::Across, label, Some("Copying…".into()), move |progress| async move {
+                        transfer::copy_into_local(&dir, &paths, policy, progress).await
+                    });
+                });
+            }
+        }
+    }
+
+    /// A drag from another pane was let go over this one (or a folder in it).
+    fn accept_drag(&mut self, drag: &PaneDrag, into: Option<String>) {
+        let Some(dest_dir) = into.or_else(|| self.current.clone()) else { return };
+        if drag.origin == self.uid && self.current.as_deref() == Some(dest_dir.as_str()) {
+            return;
+        }
+
+        // Dropping entries back into the folder they came from, or a folder inside
+        // its own tree, is refused rather than left to overwrite itself.
+        let same_place = match (&drag.server, self.server()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.id == b.id,
+            _ => false,
+        };
+        if same_place {
+            if dest_dir == drag.origin_dir {
+                self.error = "That is the folder these items are already in".into();
+                return;
+            }
+            if drag.targets.iter().any(|t| t.is_directory && (dest_dir == t.path || dest_dir.starts_with(&format!("{}/", t.path.trim_end_matches('/'))))) {
+                self.error = "A folder cannot be copied into itself".into();
+                return;
+            }
+        }
+
+        let (targets, refused) = Self::split_refused(drag.targets.clone());
+        self.error = if refused.is_empty() { String::new() } else { never_transferred_note(&refused) };
+        if targets.is_empty() {
+            return;
+        }
+        let names: Vec<String> = targets.iter().map(|t| base_name(&t.path)).collect();
+        let dest = self.fs.backend.clone();
+
+        match (drag.server.clone(), dest.clone()) {
+            // Remote → local folder: nothing was fetched until this drop
+            (Some(source), Backend::Local { .. }) => {
+                self.resolve_conflicts(&dest, dest_dir.clone(), names, true, move |pane, policy| {
+                    pane.download_with_policy(source, targets, dest_dir, policy);
+                });
+            }
+            // Remote → remote: relayed through this machine
+            (Some(source), Backend::Remote(target_server)) => {
+                self.resolve_conflicts(&dest, dest_dir.clone(), names, true, move |pane, policy| {
+                    let core = pane.core.clone();
+                    let label = if targets.len() == 1 { base_name(&targets[0].path) } else { format!("{} items", targets.len()) };
+                    let detail = Some(format!("→ {}", target_server.name));
+                    pane.run_transfer(Direction::Across, label, detail, move |progress| async move {
+                        transfer::copy_remote(&core.pool, &source, &targets, &target_server, &dest_dir, policy, progress).await
+                    });
+                });
+            }
+            // Local → remote: an upload
+            (None, Backend::Remote(server)) => {
+                let paths: Vec<String> = targets.iter().map(|t| t.path.clone()).collect();
+                self.resolve_conflicts(&dest, dest_dir.clone(), names.clone(), true, move |pane, policy| {
+                    pane.upload_with_policy(server, paths, names, dest_dir, policy);
+                });
+            }
+            // Local → local: a plain copy
+            (None, Backend::Local { .. }) => {
+                let paths: Vec<String> = targets.iter().map(|t| t.path.clone()).collect();
+                self.resolve_conflicts(&dest, dest_dir.clone(), names, true, move |pane, policy| {
+                    let label = if paths.len() == 1 { base_name(&paths[0]) } else { format!("{} items", paths.len()) };
+                    pane.run_transfer(Direction::Across, label, Some("Copying…".into()), move |progress| async move {
+                        transfer::copy_into_local(&dest_dir, &paths, policy, progress).await
+                    });
+                });
+            }
+        }
+    }
+
+    // ---- File operations ----
+
+    fn open_entry(&mut self, entry: &FileEntry) {
+        let Some(cur) = self.current.clone() else { return };
+        let full = self.fs.join(&cur, &entry.name);
+        if entry.is_dir {
+            self.load_dir(full);
+            return;
+        }
+        match self.fs.backend.clone() {
+            Backend::Local { .. } => {
+                if let Err(e) = local_fs::open_with_os(&full) {
+                    self.error = error_text(&e);
+                }
+            }
+            Backend::Remote(server) => {
+                // Opening a remote file is a download first, so it gets a row like one
+                let id = self.begin_transfer(Direction::Down, entry.name.clone(), Some("Opening…".into()));
+                let progress = self.progress_fn(id);
+                let core = self.core.clone();
+                self.spawn(async move {
+                    let result: anyhow::Result<()> = async {
+                        let local = core.watcher.open_remote_file(&core.pool, &server, &full, Some(progress)).await?;
+                        open::that(&local)?;
+                        Ok(())
+                    }
+                    .await;
+                    Msg::Opened(id, result.map_err(|e| error_text(&e)))
+                });
+            }
+        }
+    }
+
+    fn do_delete(&mut self, names: Vec<String>) {
+        let Some(dir) = self.current.clone() else { return };
+        self.deleting = true;
+        let fs = self.fs.clone();
+        self.spawn(async move {
+            let mut failed = vec![];
+            for name in &names {
+                if let Err(e) = fs.remove(&fs.join(&dir, name)).await {
+                    failed.push(format!("{name}: {}", error_text(&e)));
+                }
+            }
+            Msg::OpDone {
+                refresh: Some(dir),
+                error: (!failed.is_empty()).then(|| format!("Could not delete — {}", failed.join("; "))),
+            }
+        });
+        self.selected.clear();
+    }
+
+    fn do_mkdir(&mut self, name: String) {
+        let Some(dir) = self.current.clone() else { return };
+        let fs = self.fs.clone();
+        self.spawn(async move {
+            let r = fs.mkdir(&fs.join(&dir, &name)).await;
+            Msg::OpDone { refresh: Some(dir), error: r.err().map(|e| error_text(&e)) }
+        });
+    }
+
+    fn do_rename(&mut self, from: String, to: String) {
+        let Some(dir) = self.current.clone() else { return };
+        let fs = self.fs.clone();
+        self.spawn(async move {
+            let r = fs.rename(&fs.join(&dir, &from), &fs.join(&dir, &to)).await;
+            Msg::OpDone { refresh: Some(dir), error: r.err().map(|e| error_text(&e)) }
+        });
+    }
+
+    /// A file opened from this server was saved locally.
+    pub fn push_notice(&mut self, local_path: PathBuf, remote_path: String, server: ServerConfig) {
+        if self.server().map(|s| s.id.as_str()) != Some(server.id.as_str()) {
+            return;
+        }
+        if self.notices.iter().any(|n| n.local_path == local_path) {
+            return;
+        }
+        self.notices.push(Notice { local_path, remote_path, server, uploading: false });
+    }
+
+    fn upload_notice(&mut self, index: usize) {
+        let Some(n) = self.notices.get_mut(index) else { return };
+        n.uploading = true;
+        let (core, server, local, remote) = (self.core.clone(), n.server.clone(), n.local_path.clone(), n.remote_path.clone());
+        self.spawn(async move {
+            let r = upload_file_atomic(&core.pool, &server, &local, &remote).await;
+            Msg::NoticeUploaded(local, r.map_err(|e| error_text(&e)))
+        });
+    }
+
+    // ---- Sorting and selection ----
+
+    fn sorted(&self) -> Vec<FileEntry> {
+        let (col, asc) = self.sort;
+        let mut v = self.entries.clone();
+        v.sort_by(|a, b| {
+            b.is_dir.cmp(&a.is_dir).then_with(|| {
+                let ord = match col {
+                    SortCol::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                    SortCol::Size => a.size.cmp(&b.size),
+                    SortCol::Mtime => a.mtime.cmp(&b.mtime),
+                };
+                if asc { ord } else { ord.reverse() }
+            })
+        });
+        v
+    }
+
+    fn select_entry(&mut self, name: &str, ctrl: bool, shift: bool, sorted: &[FileEntry]) {
+        if shift {
+            if let Some(anchor) = &self.anchor {
+                let a = sorted.iter().position(|e| &e.name == anchor);
+                let b = sorted.iter().position(|e| e.name == name);
+                if let (Some(a), Some(b)) = (a, b) {
+                    let (lo, hi) = (a.min(b), a.max(b));
+                    // A range replaces the selection, unless Ctrl keeps what was there
+                    if !ctrl {
+                        self.selected.clear();
+                    }
+                    self.selected.extend(sorted[lo..=hi].iter().map(|e| e.name.clone()));
+                    return;
+                }
+            }
+        }
+        if ctrl {
+            if !self.selected.remove(name) {
+                self.selected.insert(name.to_string());
+            }
+        } else {
+            self.selected.clear();
+            self.selected.insert(name.to_string());
+        }
+        self.anchor = Some(name.to_string());
+    }
+
+    // ---- Drawing ----
+
+    pub fn show(&mut self, ui: &mut egui::Ui) {
+        self.drain();
+        let rect = ui.available_rect_before_wrap();
+        self.last_rect = rect;
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, BG);
+
+        self.notice_bar(ui);
+        self.toolbar(ui);
+        if !self.error.is_empty() {
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                ui.label(RichText::new(&self.error).color(RED).size(12.0));
+                if ui.small_button("×").clicked() {
+                    self.error.clear();
+                }
+            });
+        }
+
+        // The transfer list sits under the table and takes what it needs
+        let transfers_height = if self.transfers.is_empty() { 0.0 } else { (self.transfers.len().min(4) as f32) * 46.0 + 6.0 };
+        let list_rect = Rect::from_min_max(
+            ui.cursor().min,
+            Pos2::new(rect.right(), (rect.bottom() - transfers_height).max(ui.cursor().min.y + 60.0)),
+        );
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list_rect).layout(Layout::top_down(Align::Min)));
+        self.table(&mut child, list_rect);
+        ui.advance_cursor_after_rect(list_rect);
+
+        if !self.transfers.is_empty() {
+            self.transfers_view(ui);
+        }
+        self.dialogs(ui.ctx());
+    }
+
+    fn notice_bar(&mut self, ui: &mut egui::Ui) {
+        let mut upload = None;
+        let mut dismiss = None;
+        for (i, n) in self.notices.iter().enumerate() {
+            egui::Frame::new().fill(with_alpha(YELLOW, 28)).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{} was changed locally", base_name(&n.remote_path))).color(YELLOW));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Dismiss").clicked() {
+                            dismiss = Some(i);
+                        }
+                        let label = if n.uploading { "Uploading…" } else { "Upload changes" };
+                        if ui.add_enabled(!n.uploading, egui::Button::new(label)).clicked() {
+                            upload = Some(i);
+                        }
+                    });
+                });
+            });
+        }
+        if let Some(i) = upload {
+            self.upload_notice(i);
+        }
+        if let Some(i) = dismiss {
+            let n = self.notices.remove(i);
+            self.core.watcher.stop_watching(&n.local_path);
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        let remote = !self.is_local();
+        egui::Frame::new().fill(BG3).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let can_up = self.current.as_deref().and_then(|c| self.fs.parent(c)).is_some();
+                if ui.add_enabled(can_up, egui::Button::new("↑")).on_hover_text("Parent folder").clicked() {
+                    if let Some(up) = self.current.as_deref().and_then(|c| self.fs.parent(c)) {
+                        self.load_dir(up);
+                    }
+                }
+                if icon_button(ui, Icon::Refresh, "Refresh").clicked() {
+                    if let Some(c) = self.current.clone() {
+                        self.load_dir(c);
+                    }
+                }
+
+                if !self.roots.is_empty() && self.roots.len() > 1 {
+                    let cur_root = self.current.as_deref().map(|c| c.chars().take(3).collect::<String>()).unwrap_or_default();
+                    egui::ComboBox::from_id_salt(("drive", self.uid)).selected_text(cur_root).width(54.0).show_ui(ui, |ui| {
+                        for root in self.roots.clone() {
+                            if ui.selectable_label(false, &root).clicked() {
+                                self.load_dir(root);
+                            }
+                        }
+                    });
+                }
+
+                let buttons_w = if remote { 4.0 * 30.0 } else { 2.0 * 30.0 + 4.0 };
+                let edit = ui.add_sized(
+                    [(ui.available_width() - buttons_w).max(80.0), 24.0],
+                    egui::TextEdit::singleline(&mut self.path_input).font(FontId::monospace(12.0)),
+                );
+                if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    let p = self.path_input.trim().to_string();
+                    if !p.is_empty() {
+                        self.load_dir(p);
+                    }
+                }
+
+                if icon_button(ui, Icon::Plus, "New folder").clicked() {
+                    self.new_dir = Some(String::new());
+                }
+                if remote {
+                    let any = !self.selected.is_empty();
+                    if icon_button_ex(ui, Icon::Download, "Download selection", any, TEXT_MID).clicked() {
+                        self.download_selected();
+                    }
+                    if icon_button(ui, Icon::Upload, "Upload files").clicked() {
+                        self.upload_button();
+                    }
+                }
+                if icon_button_ex(ui, Icon::Trash, "Delete selection", !self.selected.is_empty(), RED).clicked() {
+                    self.pending_delete = Some(self.selected.iter().cloned().collect());
+                }
+            });
+
+            if self.new_dir.is_some() {
+                let mut commit = None;
+                let mut cancel = false;
+                ui.horizontal(|ui| {
+                    let name = self.new_dir.as_mut().unwrap();
+                    let edit = ui.add(egui::TextEdit::singleline(name).hint_text("New folder name").desired_width(220.0));
+                    edit.request_focus();
+                    if ui.input(|i| i.key_pressed(Key::Enter)) && !name.trim().is_empty() {
+                        commit = Some(name.trim().to_string());
+                    }
+                    if ui.button("Create").clicked() && !name.trim().is_empty() {
+                        commit = Some(name.trim().to_string());
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                        cancel = true;
+                    }
+                });
+                if let Some(name) = commit {
+                    self.new_dir = None;
+                    self.do_mkdir(name);
+                } else if cancel {
+                    self.new_dir = None;
+                }
+            }
+        });
+    }
+
+    fn table(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let sorted = self.sorted();
+        let row_h = 24.0;
+        let name_w = (rect.width() - 220.0).max(120.0);
+
+        // Header
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (label, col, width) in [("Name", SortCol::Name, name_w), ("Size", SortCol::Size, 80.0), ("Modified", SortCol::Mtime, 140.0)] {
+                let arrow = if self.sort.0 == col { if self.sort.1 { " ▲" } else { " ▼" } } else { "" };
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
+                ui.painter().text(
+                    r.left_center() + Vec2::new(10.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    format!("{}{arrow}", label.to_uppercase()),
+                    FontId::proportional(10.5),
+                    if self.sort.0 == col { ACCENT } else { TEXT_DIM },
+                );
+                if resp.clicked() {
+                    self.sort = if self.sort.0 == col { (col, !self.sort.1) } else { (col, true) };
+                }
+            }
+        });
+        ui.painter().hline(rect.x_range(), ui.cursor().top(), Stroke::new(1.0, BORDER));
+
+        let body = Rect::from_min_max(ui.cursor().min, rect.max);
+        let body_resp = ui.interact(body, ui.scope_id().with(("body", self.uid)), Sense::click());
+        let mut open_entry: Option<FileEntry> = None;
+        let mut drop_target: Option<(Option<String>, PaneDrag)> = None;
+        let mut start_rename: Option<String> = None;
+        let mut want_delete = false;
+        let mut commit_rename: Option<(String, String)> = None;
+        let mut cancel_rename = false;
+
+        if sorted.is_empty() && !self.loading && self.current.is_some() {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| ui.label(RichText::new("This folder is empty").color(TEXT_DIM)));
+        }
+        if self.loading && self.entries.is_empty() {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| ui.spinner());
+        }
+
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, row_h, sorted.len(), |ui, range| {
+            for idx in range {
+                let entry = &sorted[idx];
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(rect.width(), row_h), Sense::click_and_drag());
+                let selected = self.selected.contains(&entry.name);
+                let hover_drop = entry.is_dir
+                    && resp.dnd_hover_payload::<PaneDrag>().is_some_and(|d| d.origin != self.uid || self.current.as_deref() != Some(&d.origin_dir));
+                if selected {
+                    ui.painter().rect_filled(r, CornerRadius::ZERO, with_alpha(ACCENT, 46));
+                } else if hover_drop {
+                    ui.painter().rect_filled(r, CornerRadius::ZERO, with_alpha(GREEN, 40));
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(r, CornerRadius::ZERO, with_alpha(SURFACE, 120));
+                }
+
+                paint_entry_icon(ui.painter(), Rect::from_min_size(r.min + Vec2::new(10.0, 5.0), Vec2::splat(14.0)), entry.is_dir);
+
+                let renaming = self.rename.as_ref().is_some_and(|(n, _)| n == &entry.name);
+                let name_rect = Rect::from_min_size(r.min + Vec2::new(32.0, 0.0), Vec2::new(name_w - 36.0, row_h));
+                if renaming {
+                    let (_, text) = self.rename.as_mut().unwrap();
+                    let edit = ui.put(name_rect.shrink2(Vec2::new(0.0, 2.0)), egui::TextEdit::singleline(text));
+                    edit.request_focus();
+                    if ui.input(|i| i.key_pressed(Key::Enter)) {
+                        commit_rename = Some((entry.name.clone(), text.trim().to_string()));
+                    } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+                        cancel_rename = true;
+                    }
+                } else {
+                    let color = if entry.is_dir { ACCENT_HI } else { TEXT };
+                    let galley = ui.painter().layout_no_wrap(entry.name.clone(), FontId::proportional(13.0), color);
+                    let clip = ui.painter().with_clip_rect(name_rect);
+                    clip.galley(Pos2::new(name_rect.left(), r.center().y - galley.size().y / 2.0), galley, color);
+                }
+                if !entry.is_dir {
+                    ui.painter().text(
+                        Pos2::new(r.left() + name_w + 80.0 - 10.0, r.center().y),
+                        Align2::RIGHT_CENTER,
+                        format_size(entry.size),
+                        FontId::proportional(12.0),
+                        TEXT_MID,
+                    );
+                }
+                ui.painter().text(
+                    Pos2::new(r.left() + name_w + 80.0 + 10.0, r.center().y),
+                    Align2::LEFT_CENTER,
+                    format_date(entry.mtime),
+                    FontId::proportional(12.0),
+                    TEXT_DIM,
+                );
+
+                // Click, range, toggle
+                if resp.clicked() && !renaming {
+                    let m = ui.input(|i| i.modifiers);
+                    self.select_entry(&entry.name, m.command || m.ctrl, m.shift, &sorted);
+                }
+                if resp.double_clicked() && !renaming {
+                    open_entry = Some(entry.clone());
+                }
+                if resp.secondary_clicked() && !self.selected.contains(&entry.name) {
+                    self.selected.clear();
+                    self.selected.insert(entry.name.clone());
+                    self.anchor = Some(entry.name.clone());
+                }
+
+                // Starts a drag carrying what is selected
+                if resp.drag_started_by(PointerButton::Primary) && !renaming {
+                    if !self.selected.contains(&entry.name) {
+                        self.selected.clear();
+                        self.selected.insert(entry.name.clone());
+                    }
+                    let targets = self.selected_targets();
+                    if let Some(cur) = self.current.clone() {
+                        resp.dnd_set_drag_payload(PaneDrag { origin: self.uid, origin_dir: cur, server: self.server().cloned(), targets });
+                    }
+                }
+                if entry.is_dir {
+                    if let Some(drag) = resp.dnd_release_payload::<PaneDrag>() {
+                        let into = self.current.as_deref().map(|c| self.fs.join(c, &entry.name));
+                        drop_target = Some((into, (*drag).clone()));
+                    }
+                }
+
+                resp.context_menu(|ui| {
+                    if ui.button("Open").clicked() {
+                        open_entry = Some(entry.clone());
+                        ui.close();
+                    }
+                    if !self.is_local() {
+                        if ui.button("Download…").clicked() {
+                            self.download_selected();
+                            ui.close();
+                        }
+                    }
+                    if ui.button("Rename").clicked() {
+                        start_rename = Some(entry.name.clone());
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.add(egui::Button::new(RichText::new("Delete").color(RED))).clicked() {
+                        want_delete = true;
+                        ui.close();
+                    }
+                });
+            }
+        });
+
+        // Dropped on the pane itself rather than on a folder row
+        if let Some(drag) = body_resp.dnd_release_payload::<PaneDrag>() {
+            if drop_target.is_none() {
+                drop_target = Some((None, (*drag).clone()));
+            }
+        }
+        let dragging_here = DragAndDrop::payload::<PaneDrag>(ui.ctx()).is_some_and(|d| d.origin != self.uid);
+        if dragging_here && body_resp.contains_pointer() {
+            ui.painter().rect_stroke(body.shrink(2.0), CornerRadius::same(6), Stroke::new(2.0, GREEN), StrokeKind::Inside);
+        }
+
+        body_resp.context_menu(|ui| {
+            if ui.button("New folder").clicked() {
+                self.new_dir = Some(String::new());
+                ui.close();
+            }
+            if !self.is_local() && ui.button("Upload files…").clicked() {
+                self.upload_button();
+                ui.close();
+            }
+            if ui.button("Refresh").clicked() {
+                if let Some(c) = self.current.clone() {
+                    self.load_dir(c);
+                }
+                ui.close();
+            }
+        });
+
+        // Keyboard, while the pointer is over this pane and no text field has focus
+        if ui.rect_contains_pointer(rect) && !ui.ctx().egui_wants_keyboard_input() {
+            let (del, f2, all, back, enter) = ui.input(|i| {
+                (
+                    i.key_pressed(Key::Delete),
+                    i.key_pressed(Key::F2),
+                    i.key_pressed(Key::A) && i.modifiers.command,
+                    i.key_pressed(Key::Backspace),
+                    i.key_pressed(Key::Enter),
+                )
+            });
+            if del && !self.selected.is_empty() {
+                want_delete = true;
+            }
+            if f2 && self.selected.len() == 1 {
+                start_rename = self.selected.iter().next().cloned();
+            }
+            if all {
+                self.selected = sorted.iter().map(|e| e.name.clone()).collect();
+            }
+            if back {
+                if let Some(up) = self.current.as_deref().and_then(|c| self.fs.parent(c)) {
+                    self.load_dir(up);
+                }
+            }
+            if enter && self.selected.len() == 1 {
+                open_entry = sorted.iter().find(|e| self.selected.contains(&e.name)).cloned();
+            }
+        }
+
+        if let Some(name) = start_rename {
+            self.rename = Some((name.clone(), name));
+        }
+        if let Some((from, to)) = commit_rename {
+            self.rename = None;
+            if !to.is_empty() && to != from {
+                self.do_rename(from, to);
+            }
+        } else if cancel_rename {
+            self.rename = None;
+        }
+        if want_delete && !self.selected.is_empty() {
+            self.pending_delete = Some(self.selected.iter().cloned().collect());
+        }
+        if let Some(entry) = open_entry {
+            self.open_entry(&entry);
+        }
+        if let Some((into, drag)) = drop_target {
+            self.accept_drag(&drag, into);
+        }
+    }
+
+    fn transfers_view(&mut self, ui: &mut egui::Ui) {
+        let mut hide = vec![];
+        ui.separator();
+        for t in &self.transfers {
+            let stalled = t.status == Status::Running && t.updated.elapsed() > STALL;
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 3)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (arrow, color) = match (t.status, t.direction) {
+                        (Status::Error, _) => (Icon::Warn, RED),
+                        (Status::Done, _) => (Icon::Check, GREEN),
+                        (_, Direction::Up) => (Icon::Upload, ACCENT),
+                        (_, Direction::Down) => (Icon::Download, CYAN),
+                        (_, Direction::Across) => (Icon::Swap, YELLOW),
+                    };
+                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                    paint_icon(ui.painter(), ir, arrow, color);
+                    ui.label(RichText::new(&t.label).strong());
+                    if let Some(d) = &t.detail {
+                        ui.label(RichText::new(d).color(TEXT_DIM).size(11.0));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if (t.status != Status::Running || stalled) && ui.small_button("×").clicked() {
+                            hide.push(t.id);
+                        }
+                        if t.status == Status::Running && t.progress.total > 0 {
+                            ui.label(
+                                RichText::new(format!("{} / {}", format_size(t.progress.transferred), format_size(t.progress.total)))
+                                    .color(TEXT_DIM)
+                                    .size(11.0),
+                            );
+                        }
+                    });
+                });
+                match t.status {
+                    Status::Running => {
+                        let pct = t.progress.percent() as f32 / 100.0;
+                        ui.add(egui::ProgressBar::new(pct).desired_height(6.0).fill(ACCENT));
+                        if !t.progress.current_file.is_empty() {
+                            ui.label(RichText::new(&t.progress.current_file).color(TEXT_DIM).size(11.0));
+                        }
+                        if stalled {
+                            ui.label(RichText::new("No news for a while — still waiting").color(YELLOW).size(11.0));
+                        }
+                    }
+                    Status::Error => {
+                        ui.label(RichText::new(t.error.clone().unwrap_or_default()).color(RED).size(11.0));
+                    }
+                    _ => {}
+                }
+            });
+        }
+        self.transfers.retain(|t| !hide.contains(&t.id));
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        // Delete confirmation
+        if let Some(names) = self.pending_delete.clone() {
+            let mut answer = None;
+            egui::Window::new("Delete")
+                .id(egui::Id::new(("delete", self.uid)))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_min_width(340.0);
+                    ui.label(format!("Delete {} item{}?", names.len(), if names.len() == 1 { "" } else { "s" }));
+                    for n in names.iter().take(6) {
+                        ui.label(RichText::new(n).monospace().color(TEXT_MID));
+                    }
+                    if names.len() > 6 {
+                        ui.label(RichText::new(format!("…and {} more", names.len() - 6)).color(TEXT_DIM));
+                    }
+                    ui.label(RichText::new("Folders are deleted with everything inside. This cannot be undone.").color(TEXT_DIM).size(11.0));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            answer = Some(false);
+                        }
+                        if ui.add(egui::Button::new(RichText::new("Delete").color(Color32::WHITE)).fill(RED.gamma_multiply(0.7))).clicked() {
+                            answer = Some(true);
+                        }
+                    });
+                });
+            match answer {
+                Some(true) => {
+                    self.pending_delete = None;
+                    self.do_delete(names);
+                }
+                Some(false) => self.pending_delete = None,
+                None => {}
+            }
+        }
+
+        // The oldest unanswered conflict question
+        if !self.conflicts.is_empty() {
+            let mut choice = None;
+            {
+                let prompt = &self.conflicts[0];
+                egui::Window::new("Already there")
+                    .id(egui::Id::new(("conflict", self.uid)))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        ui.set_min_width(360.0);
+                        ui.label(format!("{} of {} items are already in that folder", prompt.conflicting.len(), prompt.total));
+                        for n in prompt.conflicting.iter().take(6) {
+                            ui.label(RichText::new(n).monospace().color(TEXT_MID));
+                        }
+                        if prompt.conflicting.len() > 6 {
+                            ui.label(RichText::new(format!("…and {} more", prompt.conflicting.len() - 6)).color(TEXT_DIM));
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.add_enabled(prompt.keep_both, egui::Button::new("Keep both")).clicked() {
+                                choice = Some(Choice::Policy(ConflictPolicy::KeepBoth));
+                            }
+                            if ui.button("Replace").clicked() {
+                                choice = Some(Choice::Policy(ConflictPolicy::Replace));
+                            }
+                            if ui.button("Skip those").clicked() {
+                                choice = Some(Choice::Policy(ConflictPolicy::Skip));
+                            }
+                            if ui.button("Cancel").clicked() {
+                                choice = Some(Choice::Cancel);
+                            }
+                        });
+                    });
+            }
+            if let Some(c) = choice {
+                let prompt = self.conflicts.pop_front().unwrap();
+                (prompt.then)(self, c);
+            }
+        }
+
+        // A drag in flight shows what it carries next to the pointer
+        if let (Some(drag), Some(pos)) = (DragAndDrop::payload::<PaneDrag>(ctx), ctx.pointer_latest_pos()) {
+            if drag.origin == self.uid {
+                let text = if drag.targets.len() == 1 { base_name(&drag.targets[0].path) } else { format!("{} items", drag.targets.len()) };
+                let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("drag-label")));
+                let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), TEXT);
+                let r = Rect::from_min_size(pos + Vec2::new(14.0, 14.0), galley.size() + Vec2::new(16.0, 8.0));
+                painter.rect_filled(r, CornerRadius::same(6), SURFACE2);
+                painter.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0, ACCENT), StrokeKind::Inside);
+                painter.galley(r.min + Vec2::new(8.0, 4.0), galley, TEXT);
+            }
+        }
+    }
+}
+
+fn paint_entry_icon(painter: &egui::Painter, r: Rect, is_dir: bool) {
+    if is_dir {
+        let body = Rect::from_min_max(r.min + Vec2::new(0.0, r.height() * 0.25), r.max);
+        painter.rect_filled(body, CornerRadius::same(2), YELLOW);
+        painter.rect_filled(
+            Rect::from_min_size(r.min, Vec2::new(r.width() * 0.45, r.height() * 0.3)),
+            CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 },
+            YELLOW.gamma_multiply(0.8),
+        );
+    } else {
+        let page = Rect::from_min_max(r.min + Vec2::new(r.width() * 0.15, 0.0), r.max - Vec2::new(r.width() * 0.15, 0.0));
+        painter.rect_stroke(page, CornerRadius::same(2), Stroke::new(1.3, TEXT_MID), StrokeKind::Inside);
+        for i in 0..3 {
+            let y = page.top() + page.height() * (0.35 + i as f32 * 0.2);
+            painter.line_segment([Pos2::new(page.left() + 2.5, y), Pos2::new(page.right() - 2.5, y)], Stroke::new(1.0, TEXT_DIM));
+        }
+    }
+}
+
+pub fn os_paths(files: &[egui::DroppedFileHandle]) -> Vec<String> {
+    files.iter().map(|f| local_fs::to_display_path(f.path())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_read_naturally() {
+        assert_eq!(format_size(512), "512 B");
+        assert_eq!(format_size(1536), "1.5 KB");
+        assert_eq!(format_size(5 * 1024 * 1024), "5.0 MB");
+    }
+
+    #[test]
+    fn never_transferred_targets_are_refused_with_a_reason() {
+        let t = |p: &str| TransferTarget { path: p.into(), is_directory: true };
+        let (moving, refused) = FilePane::split_refused(vec![t("/a/node_modules"), t("/a/src"), t("/b/.venv")]);
+        assert_eq!(moving.len(), 1);
+        assert_eq!(refused, ["node_modules", ".venv"]);
+    }
+
+    #[test]
+    fn base_names() {
+        assert_eq!(base_name("/a/b/c"), "c");
+        assert_eq!(base_name("C:/x/y/"), "y");
+    }
+}

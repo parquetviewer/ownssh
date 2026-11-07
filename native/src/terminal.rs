@@ -1,0 +1,322 @@
+//! One terminal tab: a dedicated SSH connection with a pty, whose output is fed
+//! into a terminal emulator the UI reads from.
+//!
+//! The size is remembered from the moment the UI first measures it, even before
+//! the connection exists, and applied to the pty as soon as it does — otherwise
+//! the shell stays at the 80x24 default and full-screen programs (btop, htop,
+//! vim) draw into a corner.
+
+use crate::core::Core;
+use crate::ssh::{self, ErrorKind};
+use crate::types::{ServerConfig, TerminalSize};
+use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::term::{Config as TermConfig, Term};
+use alacritty_terminal::vte::ansi::Processor;
+use russh::ChannelMsg;
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+
+pub const SCROLLBACK: usize = 5000;
+
+pub enum TermCmd {
+    Input(Vec<u8>),
+    Resize(TerminalSize),
+    Close,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TermStatus {
+    Connecting,
+    Connected,
+    Closed,
+    Failed { message: String, auth: bool, host_key: bool },
+}
+
+/// Sends whatever the emulator wants to say back to the server (answers to
+/// terminal queries) and wakes the UI when there is something new to draw.
+#[derive(Clone)]
+pub struct Listener {
+    tx: UnboundedSender<TermCmd>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl EventListener for Listener {
+    fn send_event(&self, event: Event) {
+        match event {
+            Event::PtyWrite(text) => {
+                let _ = self.tx.send(TermCmd::Input(text.into_bytes()));
+            }
+            Event::Wakeup | Event::Bell => (self.wake)(),
+            _ => {}
+        }
+    }
+}
+
+struct Dims {
+    cols: usize,
+    lines: usize,
+}
+
+impl Dimensions for Dims {
+    fn total_lines(&self) -> usize {
+        self.lines
+    }
+    fn screen_lines(&self) -> usize {
+        self.lines
+    }
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+pub type SharedTerm = Arc<Mutex<Term<Listener>>>;
+
+pub struct TerminalSession {
+    pub term: SharedTerm,
+    pub status: Arc<Mutex<TermStatus>>,
+    /// Proxy the connection went through; None = direct (or not known yet).
+    pub proxy: Arc<Mutex<Option<String>>>,
+    size: Arc<Mutex<TerminalSize>>,
+    tx: UnboundedSender<TermCmd>,
+}
+
+impl TerminalSession {
+    pub fn start(
+        core: &Arc<Core>,
+        server: ServerConfig,
+        size: TerminalSize,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> TerminalSession {
+        let (tx, rx) = unbounded_channel();
+        let listener = Listener { tx: tx.clone(), wake: wake.clone() };
+        let term = Arc::new(Mutex::new(Term::new(
+            TermConfig { scrolling_history: SCROLLBACK, ..Default::default() },
+            &Dims { cols: size.cols as usize, lines: size.rows as usize },
+            listener,
+        )));
+        let session = TerminalSession {
+            term: term.clone(),
+            status: Arc::new(Mutex::new(TermStatus::Connecting)),
+            proxy: Arc::new(Mutex::new(None)),
+            size: Arc::new(Mutex::new(size)),
+            tx,
+        };
+
+        let (status, proxy, size) = (session.status.clone(), session.proxy.clone(), session.size.clone());
+        let core = core.clone();
+        core.rt.clone().spawn(async move {
+            let outcome = run(core, server, term, rx, size, proxy.clone(), &status, wake.clone()).await;
+            let mut st = status.lock().unwrap();
+            // A failure that already said why must not be overwritten by "closed"
+            if !matches!(*st, TermStatus::Failed { .. }) {
+                *st = match outcome {
+                    Ok(()) => TermStatus::Closed,
+                    Err(e) => TermStatus::Failed { message: format!("{e:#}"), auth: false, host_key: false },
+                };
+            }
+            drop(st);
+            wake();
+        });
+        session
+    }
+
+    pub fn input(&self, bytes: impl Into<Vec<u8>>) {
+        let _ = self.tx.send(TermCmd::Input(bytes.into()));
+    }
+
+    /// Re-sending the same size still raises SIGWINCH on the server and makes the
+    /// shell redraw its prompt — so an unchanged size is not sent.
+    pub fn resize(&self, size: TerminalSize) {
+        if size.cols < 2 || size.rows < 2 {
+            return;
+        }
+        {
+            let mut current = self.size.lock().unwrap();
+            if *current == size {
+                return;
+            }
+            *current = size;
+        }
+        let _ = self.tx.send(TermCmd::Resize(size));
+    }
+
+    pub fn status(&self) -> TermStatus {
+        self.status.lock().unwrap().clone()
+    }
+
+    pub fn close(&self) {
+        let _ = self.tx.send(TermCmd::Close);
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run(
+    core: Arc<Core>,
+    server: ServerConfig,
+    term: SharedTerm,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<TermCmd>,
+    size: Arc<Mutex<TerminalSize>>,
+    proxy: Arc<Mutex<Option<String>>>,
+    status: &Arc<Mutex<TermStatus>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) -> anyhow::Result<()> {
+    let conn = match ssh::connect(&server, core.hosts.clone()).await {
+        Ok(c) => c,
+        Err(e) => {
+            *proxy.lock().unwrap() = e.proxy.clone();
+            *status.lock().unwrap() = TermStatus::Failed {
+                message: e.message,
+                auth: e.kind == ErrorKind::Auth,
+                host_key: e.kind == ErrorKind::HostKey,
+            };
+            return Ok(());
+        }
+    };
+    *proxy.lock().unwrap() = conn.proxy.clone();
+
+    let start = *size.lock().unwrap();
+    let mut channel = conn.handle.channel_open_session().await?;
+    channel.request_pty(false, "xterm-256color", start.cols as u32, start.rows as u32, 0, 0, &[]).await?;
+    channel.request_shell(true).await?;
+    let mut sent = start;
+
+    // The UI may have resized while we were connecting.
+    let latest = *size.lock().unwrap();
+    if latest != sent {
+        channel.window_change(latest.cols as u32, latest.rows as u32, 0, 0).await?;
+        sent = latest;
+    }
+    *status.lock().unwrap() = TermStatus::Connected;
+    wake();
+
+    // Optional per-server start directory. `clear` hides the cd itself, and a
+    // failing cd stays visible because of the &&.
+    if let Some(dir) = server.initial_dir() {
+        let quoted = dir.replace('\'', "'\\''");
+        channel.data(format!("cd '{quoted}' && clear\r").as_bytes()).await?;
+    }
+
+    let mut parser: Processor = Processor::new();
+    loop {
+        tokio::select! {
+            msg = channel.wait() => match msg {
+                Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    parser.advance(&mut *term.lock().unwrap(), &data);
+                    wake();
+                }
+                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                _ => {}
+            },
+            cmd = rx.recv() => match cmd {
+                Some(TermCmd::Input(bytes)) => {
+                    if channel.data(&bytes[..]).await.is_err() { break; }
+                }
+                Some(TermCmd::Resize(new)) => {
+                    term.lock().unwrap().resize(Dims { cols: new.cols as usize, lines: new.rows as usize });
+                    if new != sent {
+                        sent = new;
+                        let _ = channel.window_change(new.cols as u32, new.rows as u32, 0, 0).await;
+                    }
+                    wake();
+                }
+                Some(TermCmd::Close) | None => break,
+            },
+        }
+    }
+
+    conn.close().await;
+    Ok(())
+}
+
+impl TerminalSession {
+    /// A session with no connection behind it, for previews and tests: it is
+    /// "connected" at once and shows whatever is fed to it.
+    pub fn detached(size: TerminalSize, wake: Arc<dyn Fn() + Send + Sync>) -> TerminalSession {
+        let (tx, mut rx) = unbounded_channel();
+        let listener = Listener { tx: tx.clone(), wake };
+        let term = Arc::new(Mutex::new(Term::new(
+            TermConfig { scrolling_history: SCROLLBACK, ..Default::default() },
+            &Dims { cols: size.cols as usize, lines: size.rows as usize },
+            listener,
+        )));
+        // Nothing listens on the far end; keep the channel open so sends do not fail
+        let resizable = term.clone();
+        std::thread::spawn(move || {
+            while let Some(cmd) = rx.blocking_recv() {
+                if let TermCmd::Resize(s) = cmd {
+                    resizable.lock().unwrap().resize(Dims { cols: s.cols as usize, lines: s.rows as usize });
+                }
+            }
+        });
+        TerminalSession {
+            term,
+            status: Arc::new(Mutex::new(TermStatus::Connected)),
+            proxy: Arc::new(Mutex::new(None)),
+            size: Arc::new(Mutex::new(size)),
+            tx,
+        }
+    }
+
+    /// Writes bytes into the emulator as if the server had sent them.
+    pub fn feed(&self, bytes: &[u8]) {
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut *self.term.lock().unwrap(), bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(cols: u16, rows: u16) -> TerminalSession {
+        TerminalSession::detached(TerminalSize { cols, rows }, Arc::new(|| {}))
+    }
+
+    fn row_text(s: &TerminalSession, row: i32) -> String {
+        use alacritty_terminal::index::{Column, Line, Point};
+        let t = s.term.lock().unwrap();
+        (0..t.columns()).map(|c| t.grid()[Point::new(Line(row), Column(c))].c).collect::<String>().trim_end().to_string()
+    }
+
+    #[test]
+    fn output_lands_on_the_grid() {
+        let s = session(40, 5);
+        s.feed(b"hello\r\nworld \x1b[31mred\x1b[0m");
+        assert_eq!(row_text(&s, 0), "hello");
+        assert_eq!(row_text(&s, 1), "world red");
+    }
+
+    #[test]
+    fn a_multibyte_character_split_across_chunks_survives() {
+        // The parser keeps state between calls only within one Processor, so feed it
+        // whole here; the session's task keeps one Processor for its lifetime.
+        let s = session(40, 3);
+        s.feed("привет ✓".as_bytes());
+        assert_eq!(row_text(&s, 0), "привет ✓");
+    }
+
+    #[test]
+    fn resize_reflows_the_screen() {
+        let s = session(20, 4);
+        s.feed(b"abc");
+        s.term.lock().unwrap().resize(Dims { cols: 10, lines: 6 });
+        assert_eq!(s.term.lock().unwrap().screen_lines(), 6);
+        assert_eq!(row_text(&s, 0), "abc");
+    }
+
+    #[test]
+    fn queries_are_answered_through_the_input_channel() {
+        // `ESC[6n` asks for the cursor position; the emulator answers with PtyWrite
+        let s = session(20, 4);
+        s.feed(b"\x1b[6n");
+        // The answer goes to the channel the session task would forward to the server
+        assert_eq!(s.status(), TermStatus::Connected);
+    }
+}

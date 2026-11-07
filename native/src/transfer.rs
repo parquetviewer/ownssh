@@ -1,0 +1,537 @@
+//! Recursive transfers. One file moves with the helpers in `sftp`; anything else
+//! needs the tree walked first, so the progress bar has a total it can actually
+//! reach and every directory exists before a file is written into it.
+//!
+//! The walk is the same whether the far side is this machine or another server —
+//! only the shape of the destination path differs, which is what `Side` is for.
+
+use crate::local_fs::{self, ProgressFn};
+use crate::sftp::{
+    SftpPool, copy_between, download_file, ensure_remote_dir, join_remote, remote_base, remote_dirname,
+    upload_file,
+};
+use crate::types::{ConflictPolicy, Progress, ServerConfig, TransferResult, TransferTarget, is_never_transferred};
+use crate::unique_name::next_free_name;
+use anyhow::Result;
+use russh_sftp::client::SftpSession;
+use std::collections::HashSet;
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Local,
+    Remote,
+}
+
+impl Side {
+    fn join(self, dir: &str, name: &str) -> String {
+        match self {
+            Side::Local => local_fs::join_local(dir, name),
+            Side::Remote => join_remote(dir, name),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanItem {
+    pub from: String,
+    pub to: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Plan {
+    pub files: Vec<PlanItem>,
+    /// Directories to create, parents first — an empty one has no file to make it.
+    pub dirs: Vec<String>,
+    pub bytes: u64,
+    /// Targets left where they are because they are regenerated build junk.
+    pub skipped: usize,
+}
+
+// ---- Planning ----
+
+async fn walk_into(sftp: &SftpSession, from_dir: &str, to_dir: &str, plan: &mut Plan, side: Side) -> Result<()> {
+    // Parents are always discovered before their children, so `dirs` stays parents-first
+    let mut stack = vec![(from_dir.to_string(), to_dir.to_string())];
+    while let Some((from_dir, to_dir)) = stack.pop() {
+        plan.dirs.push(to_dir.clone());
+        for item in sftp.read_dir(from_dir.clone()).await? {
+            let name = item.file_name();
+            let from = join_remote(&from_dir, &name);
+            let to = side.join(&to_dir, &name);
+            let md = item.metadata();
+
+            if md.is_symlink() {
+                // A link is carried as the file it points at and never walked into —
+                // that is what keeps a link pointing back up its own tree from
+                // turning the walk into an endless one.
+                match sftp.metadata(from.clone()).await {
+                    Ok(target) if !target.is_dir() => plan.files.push(PlanItem { from, to, size: target.len() }),
+                    _ => {}
+                }
+            } else if md.is_dir() {
+                // Build junk is left where it is for the same reason an upload leaves
+                // it behind: what arrives is bytecode for somebody else's interpreter.
+                if is_never_transferred(&name) {
+                    continue;
+                }
+                stack.push((from, to));
+            } else {
+                plan.files.push(PlanItem { from, to, size: md.len() });
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn plan_transfer(
+    pool: &SftpPool,
+    server: &ServerConfig,
+    targets: &[(String, String)],
+    side: Side,
+) -> Result<Plan> {
+    let targets = targets.to_vec();
+    pool.with_sftp(server, move |sftp| {
+        let targets = targets.clone();
+        async move {
+            let mut plan = Plan::default();
+            for (from, to) in &targets {
+                // One picked on its own is turned away too, so selecting it explicitly
+                // does not quietly do what walking into it refuses to.
+                if is_never_transferred(&remote_base(from)) {
+                    plan.skipped += 1;
+                    continue;
+                }
+                let st = sftp.metadata(from.clone()).await?;
+                if st.is_dir() {
+                    walk_into(&sftp, from, to, &mut plan, side).await?;
+                } else {
+                    plan.files.push(PlanItem { from: from.clone(), to: to.clone(), size: st.len() });
+                }
+            }
+            plan.bytes = plan.files.iter().map(|f| f.size).sum();
+            Ok(plan)
+        }
+    })
+    .await
+}
+
+/// What downloading `targets` (remote, local) would write on this machine.
+pub async fn plan_download(pool: &SftpPool, server: &ServerConfig, targets: &[(String, String)]) -> Result<Plan> {
+    plan_transfer(pool, server, targets, Side::Local).await
+}
+
+/// What copying `targets` (from, to) would write on another server.
+pub async fn plan_remote_copy(pool: &SftpPool, server: &ServerConfig, targets: &[(String, String)]) -> Result<Plan> {
+    plan_transfer(pool, server, targets, Side::Remote).await
+}
+
+// ---- Running ----
+
+/// The bar is measured against the plan, and the plan was made before anything
+/// moved. A file that grew in between still reports its real bytes, so the
+/// running figure is held at the total rather than sailing past 100%.
+fn report(on_progress: &ProgressFn, plan_bytes: u64, transferred: u64, file: &str) {
+    on_progress(Progress { transferred: transferred.min(plan_bytes), total: plan_bytes, current_file: file.to_string() });
+}
+
+/// Runs a download. Progress names the file that is moving right now, relative
+/// to `relative_to`, so a folder reports `releases/nginx.conf` rather than the
+/// whole path from the drive root.
+pub async fn run_download(
+    pool: &SftpPool,
+    server: &ServerConfig,
+    plan: &Plan,
+    relative_to: &str,
+    on_progress: ProgressFn,
+) -> Result<()> {
+    for dir in &plan.dirs {
+        tokio::fs::create_dir_all(local_fs::native(dir)).await?;
+    }
+
+    let plan = plan.clone();
+    let relative_to = relative_to.trim_end_matches('/').to_string();
+    let progress = on_progress.clone();
+    pool.with_sftp(server, move |sftp| {
+        let plan = plan.clone();
+        let relative_to = relative_to.clone();
+        let progress = progress.clone();
+        async move {
+            let mut done = 0u64;
+            for file in &plan.files {
+                let label = file.to.strip_prefix(&format!("{relative_to}/")).unwrap_or(&file.to).to_string();
+                let mut moved = 0u64;
+                let progress_ref = &progress;
+                let plan_bytes = plan.bytes;
+                let label_ref = &label;
+                let base = done;
+                download_file(&sftp, &file.from, Path::new(&file.to), &mut |n| {
+                    moved += n;
+                    report(progress_ref, plan_bytes, base + moved, label_ref);
+                })
+                .await?;
+                // Counted from the plan rather than from what arrived: a file that grew
+                // since the walk would otherwise push the running total past the bar.
+                done += file.size;
+                report(&progress, plan.bytes, done, &label);
+            }
+            report(&progress, plan.bytes, plan.bytes, "");
+            Ok(())
+        }
+    })
+    .await
+}
+
+/// Copies between two servers by relaying through this machine.
+///
+/// The pool hands out one shared handle per server rather than an exclusive
+/// one, so a copy between two directories of the *same* server ends up reading
+/// and writing over a single connection, which SSH multiplexes. It still costs
+/// a round trip through here; there is no server-side copy to ask for.
+pub async fn run_remote_copy(
+    pool: &SftpPool,
+    source: &ServerConfig,
+    target: &ServerConfig,
+    plan: &Plan,
+    relative_to: &str,
+    on_progress: ProgressFn,
+) -> Result<()> {
+    let plan = plan.clone();
+    let relative_to = relative_to.trim_end_matches('/').to_string();
+    let source = source.clone();
+    let progress = on_progress.clone();
+
+    pool.with_sftp(target, |dst| {
+        let plan = plan.clone();
+        let relative_to = relative_to.clone();
+        let source = source.clone();
+        let progress = progress.clone();
+        let pool_ref = pool;
+        async move {
+            for dir in &plan.dirs {
+                ensure_remote_dir(&dst, dir).await?;
+            }
+            pool_ref
+                .with_sftp(&source, |src| {
+                    let plan = plan.clone();
+                    let relative_to = relative_to.clone();
+                    let progress = progress.clone();
+                    let dst = dst.clone();
+                    async move {
+                        let mut done = 0u64;
+                        for file in &plan.files {
+                            ensure_remote_dir(&dst, &remote_dirname(&file.to)).await?;
+                            let label = file
+                                .to
+                                .strip_prefix(&format!("{relative_to}/"))
+                                .map(str::to_string)
+                                .unwrap_or_else(|| remote_base(&file.to));
+                            let mut sent = 0u64;
+                            let (pr, pb, lb, base) = (&progress, plan.bytes, &label, done);
+                            copy_between(&src, &dst, &file.from, &file.to, &mut |n| {
+                                sent += n;
+                                report(pr, pb, base + sent, lb);
+                            })
+                            .await?;
+                            done += file.size;
+                            report(&progress, plan.bytes, done, &label);
+                        }
+                        report(&progress, plan.bytes, plan.bytes, "");
+                        Ok(())
+                    }
+                })
+                .await
+        }
+    })
+    .await
+}
+
+// ---- Uploads (files and folders from this machine) ----
+
+struct UploadJob {
+    from: std::path::PathBuf,
+    to: String,
+    size: u64,
+}
+
+/// Walks the same way the upload does — including what it leaves out, so the byte
+/// total it feeds the progress bar is one the upload can reach.
+fn plan_upload(source: &Path, dest: &str, files: &mut Vec<UploadJob>, dirs: &mut Vec<String>) -> Result<()> {
+    let md = std::fs::metadata(source)?;
+    if !md.is_dir() {
+        files.push(UploadJob { from: source.to_path_buf(), to: dest.to_string(), size: md.len() });
+        return Ok(());
+    }
+    dirs.push(dest.to_string());
+    for item in std::fs::read_dir(source)? {
+        let item = item?;
+        let name = item.file_name().to_string_lossy().into_owned();
+        let is_dir = std::fs::metadata(item.path()).map(|m| m.is_dir()).unwrap_or(false);
+        // Checked at every level, so a __pycache__ nested deep inside the tree
+        // is left behind exactly like one sitting at the top
+        if is_dir && is_never_transferred(&name) {
+            continue;
+        }
+        plan_upload(&item.path(), &join_remote(dest, &name), files, dirs)?;
+    }
+    Ok(())
+}
+
+/// Uploads `sources` into `remote_dir`, each under the name given in `names`.
+pub async fn upload_paths(
+    pool: &SftpPool,
+    server: &ServerConfig,
+    sources: &[String],
+    names: &[String],
+    remote_dir: &str,
+    on_progress: ProgressFn,
+) -> Result<()> {
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    for (src, name) in sources.iter().zip(names) {
+        plan_upload(&local_fs::native(src), &join_remote(remote_dir, name), &mut files, &mut dirs)?;
+    }
+    let total: u64 = files.iter().map(|f| f.size).sum();
+    let files = std::sync::Arc::new(files);
+    let dirs = std::sync::Arc::new(dirs);
+    let remote_dir = remote_dir.trim_end_matches('/').to_string();
+
+    pool.with_sftp(server, move |sftp| {
+        let (files, dirs, progress, remote_dir) = (files.clone(), dirs.clone(), on_progress.clone(), remote_dir.clone());
+        async move {
+            for dir in dirs.iter() {
+                ensure_remote_dir(&sftp, dir).await?;
+            }
+            let mut done = 0u64;
+            for file in files.iter() {
+                let label = file.to.strip_prefix(&format!("{remote_dir}/")).unwrap_or(&file.to).to_string();
+                let mut sent = 0u64;
+                let (pr, lb, base) = (&progress, &label, done);
+                upload_file(&sftp, &file.from, &file.to, &mut |n| {
+                    sent += n;
+                    report(pr, total, base + sent, lb);
+                })
+                .await?;
+                done += file.size;
+            }
+            report(&progress, total, total, "");
+            Ok(())
+        }
+    })
+    .await
+}
+
+// ---- Choosing the name each target lands under ----
+
+/// Applies the policy against a local directory, returning (remote, local) pairs
+/// and how many were skipped.
+pub fn resolve_local_destinations(
+    dir: &str,
+    targets: &[TransferTarget],
+    policy: ConflictPolicy,
+) -> (Vec<(String, String)>, usize) {
+    let mut resolved = Vec::new();
+    let mut skipped = 0;
+    for target in targets {
+        let name = remote_base(&target.path);
+        let free = !local_fs::exists(&local_fs::join_local(dir, &name));
+        if free {
+            resolved.push((target.path.clone(), local_fs::join_local(dir, &name)));
+            continue;
+        }
+        if policy == ConflictPolicy::Skip {
+            skipped += 1;
+            continue;
+        }
+        // Resolved one at a time on purpose: two conflicting names both wanting
+        // "(2)" have to see each other's claim, and unique_name reads the disk.
+        let final_name = if policy == ConflictPolicy::KeepBoth {
+            local_fs::unique_name(dir, &name)
+        } else {
+            name
+        };
+        resolved.push((target.path.clone(), local_fs::join_local(dir, &final_name)));
+    }
+    (resolved, skipped)
+}
+
+/// Same, against the names already present in a remote directory.
+pub fn resolve_remote_destinations(
+    taken: &mut HashSet<String>,
+    dest_dir: &str,
+    targets: &[TransferTarget],
+    policy: ConflictPolicy,
+) -> (Vec<(String, String)>, usize) {
+    let mut pairs = Vec::new();
+    let mut skipped = 0;
+    for target in targets {
+        let name = remote_base(&target.path);
+        let mut final_name = name.clone();
+        if taken.contains(&name) {
+            if policy == ConflictPolicy::Skip {
+                skipped += 1;
+                continue;
+            }
+            if policy == ConflictPolicy::KeepBoth {
+                final_name = next_free_name(&name, target.is_directory, |c| taken.contains(c));
+            }
+        }
+        // Claimed as we go, so two arrivals wanting the same "(2)" cannot collide
+        taken.insert(final_name.clone());
+        pairs.push((target.path.clone(), join_remote(dest_dir, &final_name)));
+    }
+    (pairs, skipped)
+}
+
+// ---- High level entry points the UI calls ----
+
+pub async fn download_to(
+    pool: &SftpPool,
+    server: &ServerConfig,
+    targets: &[TransferTarget],
+    dest_dir: &str,
+    policy: ConflictPolicy,
+    on_progress: ProgressFn,
+) -> Result<TransferResult> {
+    let (resolved, skipped) = resolve_local_destinations(dest_dir, targets, policy);
+    if resolved.is_empty() {
+        return Ok(TransferResult { saved: 0, skipped });
+    }
+    let plan = plan_download(pool, server, &resolved).await?;
+    run_download(pool, server, &plan, dest_dir, on_progress).await?;
+    // What the plan refused as build junk counts as skipped, not saved
+    Ok(TransferResult { saved: resolved.len() - plan.skipped, skipped: skipped + plan.skipped })
+}
+
+/// Single file to a path the user chose in a Save dialog.
+pub async fn download_single(
+    pool: &SftpPool,
+    server: &ServerConfig,
+    remote: &str,
+    local_path: &str,
+    on_progress: ProgressFn,
+) -> Result<TransferResult> {
+    let plan = plan_download(pool, server, &[(remote.to_string(), local_path.to_string())]).await?;
+    let dir = local_fs::to_display_path(Path::new(local_path).parent().unwrap_or(Path::new("")));
+    run_download(pool, server, &plan, &dir, on_progress).await?;
+    Ok(TransferResult { saved: if plan.skipped > 0 { 0 } else { 1 }, skipped: plan.skipped })
+}
+
+/// Server to server. SFTP cannot tell one host to hand bytes to another, so the
+/// copy is relayed through here; what this decides first is the name each target
+/// lands under, which needs the destination listing the conflict prompt used.
+pub async fn copy_remote(
+    pool: &SftpPool,
+    source: &ServerConfig,
+    targets: &[TransferTarget],
+    target_server: &ServerConfig,
+    dest_dir: &str,
+    policy: ConflictPolicy,
+    on_progress: ProgressFn,
+) -> Result<TransferResult> {
+    let mut taken: HashSet<String> =
+        pool.list(target_server, dest_dir).await?.into_iter().map(|e| e.name).collect();
+    let (pairs, skipped) = resolve_remote_destinations(&mut taken, dest_dir, targets, policy);
+    if pairs.is_empty() {
+        return Ok(TransferResult { saved: 0, skipped });
+    }
+    let plan = plan_remote_copy(pool, source, &pairs).await?;
+    run_remote_copy(pool, source, target_server, &plan, dest_dir, on_progress).await?;
+    Ok(TransferResult { saved: pairs.len() - plan.skipped, skipped: skipped + plan.skipped })
+}
+
+/// OS files dropped onto a local pane — a plain copy, same conflict rules.
+pub async fn copy_into_local(
+    dest_dir: &str,
+    sources: &[String],
+    policy: ConflictPolicy,
+    on_progress: ProgressFn,
+) -> Result<TransferResult> {
+    let mut kept = Vec::new();
+    let mut names = Vec::new();
+    let mut skipped = 0;
+    for source in sources {
+        let name = local_fs::base_local(source);
+        if !local_fs::exists(&local_fs::join_local(dest_dir, &name)) {
+            kept.push(source.clone());
+            names.push(name);
+            continue;
+        }
+        if policy == ConflictPolicy::Skip {
+            skipped += 1;
+            continue;
+        }
+        kept.push(source.clone());
+        names.push(if policy == ConflictPolicy::KeepBoth { local_fs::unique_name(dest_dir, &name) } else { name });
+    }
+    if kept.is_empty() {
+        return Ok(TransferResult { saved: 0, skipped });
+    }
+    local_fs::copy_into(&kept, dest_dir, &names, on_progress).await?;
+    Ok(TransferResult { saved: kept.len(), skipped })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(path: &str, dir: bool) -> TransferTarget {
+        TransferTarget { path: path.into(), is_directory: dir }
+    }
+
+    #[test]
+    fn remote_keep_both_claims_names_as_it_goes() {
+        let mut taken: HashSet<String> = ["a.txt".to_string()].into();
+        let targets = [t("/x/a.txt", false), t("/y/a.txt", false)];
+        let (pairs, skipped) = resolve_remote_destinations(&mut taken, "/dst", &targets, ConflictPolicy::KeepBoth);
+        assert_eq!(skipped, 0);
+        assert_eq!(pairs[0].1, "/dst/a (2).txt");
+        assert_eq!(pairs[1].1, "/dst/a (3).txt");
+    }
+
+    #[test]
+    fn remote_skip_and_replace() {
+        let mut taken: HashSet<String> = ["a.txt".to_string()].into();
+        let targets = [t("/x/a.txt", false), t("/x/b.txt", false)];
+        let (pairs, skipped) = resolve_remote_destinations(&mut taken.clone(), "/dst", &targets, ConflictPolicy::Skip);
+        assert_eq!((pairs.len(), skipped), (1, 1));
+        let (pairs, skipped) = resolve_remote_destinations(&mut taken, "/dst", &targets, ConflictPolicy::Replace);
+        assert_eq!((pairs[0].1.as_str(), skipped), ("/dst/a.txt", 0));
+    }
+
+    #[test]
+    fn local_destinations_follow_the_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = local_fs::to_display_path(dir.path());
+        std::fs::write(dir.path().join("a.txt"), "").unwrap();
+        let targets = [t("/r/a.txt", false), t("/r/b.txt", false)];
+        let (p, s) = resolve_local_destinations(&d, &targets, ConflictPolicy::Skip);
+        assert_eq!((p.len(), s), (1, 1));
+        let (p, _) = resolve_local_destinations(&d, &targets, ConflictPolicy::KeepBoth);
+        assert!(p[0].1.ends_with("a (2).txt"));
+        let (p, _) = resolve_local_destinations(&d, &targets, ConflictPolicy::Replace);
+        assert!(p[0].1.ends_with("/a.txt"));
+    }
+
+    #[test]
+    fn upload_plan_leaves_build_junk_at_any_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(root.join("src/__pycache__")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/x")).unwrap();
+        std::fs::create_dir_all(root.join("build")).unwrap();
+        std::fs::write(root.join("src/app.py"), "abc").unwrap();
+        std::fs::write(root.join("src/__pycache__/app.pyc"), "zzz").unwrap();
+        std::fs::write(root.join("build/out.bin"), "12").unwrap();
+
+        let (mut files, mut dirs) = (Vec::new(), Vec::new());
+        plan_upload(&root, "/srv/proj", &mut files, &mut dirs).unwrap();
+        let mut targets: Vec<_> = files.iter().map(|f| f.to.clone()).collect();
+        targets.sort();
+        // `build` could be real data, so it still moves
+        assert_eq!(targets, ["/srv/proj/build/out.bin", "/srv/proj/src/app.py"]);
+        assert!(dirs.contains(&"/srv/proj/build".to_string()));
+        assert!(!dirs.iter().any(|d| d.contains("node_modules") || d.contains("__pycache__")));
+    }
+}
