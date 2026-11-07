@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Terminal as XTerm } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
-import { WebLinksAddon } from '@xterm/addon-web-links'
 import '@xterm/xterm/css/xterm.css'
 import { ServerConfig, TerminalSize } from '../../shared/types'
 
@@ -68,7 +67,6 @@ export default function Terminal({ server, sessionId }: Props) {
 
     const fit = new FitAddon()
     term.loadAddon(fit)
-    term.loadAddon(new WebLinksAddon())
     termRef.current = term
     fitRef.current = fit
 

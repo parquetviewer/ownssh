@@ -57,6 +57,10 @@ function createWindow() {
     },
   })
 
+  // Nothing in the app opens windows of its own; refuse any attempt, so that a
+  // stray window.open cannot turn a URL into a browser window inside the app.
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+
   setPromptWindow(win)
   win.on('focus', () => scheduleSync(500))
   win.on('closed', () => {
