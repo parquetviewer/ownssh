@@ -1199,7 +1199,7 @@ impl FilePane {
                     }
                 }
                 if entry.is_dir {
-                    if let Some(drag) = resp.dnd_release_payload::<PaneDrag>() {
+                    if let Some(drag) = super::take_drop::<PaneDrag>(&resp) {
                         let into = self.current.as_deref().map(|c| self.fs.join(c, &entry.name));
                         drop_target = Some((into, (*drag).clone()));
                     }
@@ -1230,7 +1230,7 @@ impl FilePane {
         });
 
         // Dropped on the pane itself rather than on a folder row
-        if let Some(drag) = body_resp.dnd_release_payload::<PaneDrag>() {
+        if let Some(drag) = super::take_drop::<PaneDrag>(&body_resp) {
             if drop_target.is_none() {
                 drop_target = Some((None, (*drag).clone()));
             }

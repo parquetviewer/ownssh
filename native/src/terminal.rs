@@ -8,6 +8,7 @@
 
 use crate::core::Core;
 use crate::ssh::{self, ErrorKind};
+use crate::stream_filter::StreamFilter;
 use crate::types::{ServerConfig, TerminalSize};
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
@@ -204,11 +205,12 @@ async fn run(
     }
 
     let mut parser: Processor = Processor::new();
+    let mut filter = StreamFilter::default();
     loop {
         tokio::select! {
             msg = channel.wait() => match msg {
                 Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                    parser.advance(&mut *term.lock().unwrap(), &data);
+                    parser.advance(&mut *term.lock().unwrap(), &filter.process(&data));
                     wake();
                 }
                 Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
@@ -267,7 +269,8 @@ impl TerminalSession {
     /// Writes bytes into the emulator as if the server had sent them.
     pub fn feed(&self, bytes: &[u8]) {
         let mut parser: Processor = Processor::new();
-        parser.advance(&mut *self.term.lock().unwrap(), bytes);
+        let bytes = StreamFilter::default().process(bytes);
+        parser.advance(&mut *self.term.lock().unwrap(), &bytes);
     }
 }
 
@@ -320,3 +323,66 @@ mod tests {
         assert_eq!(s.status(), TermStatus::Connected);
     }
 }
+
+#[cfg(test)]
+mod altscreen_tests {
+    use super::*;
+    use alacritty_terminal::index::{Column, Line, Point};
+
+    fn text(s: &TerminalSession) -> String {
+        let t = s.term.lock().unwrap();
+        (0..t.screen_lines() as i32)
+            .map(|r| (0..t.columns()).map(|c| t.grid()[Point::new(Line(r), Column(c))].c).collect::<String>().trim_end().to_string())
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    fn session() -> TerminalSession {
+        TerminalSession::detached(TerminalSize { cols: 30, rows: 4 }, Arc::new(|| {}))
+    }
+
+    /// What `screen` sends: enter the alternate screen, draw, leave it again.
+    #[test]
+    fn leaving_the_alternate_screen_restores_the_shell() {
+        for (enter, leave) in [("\x1b[?1049h", "\x1b[?1049l"), ("\x1b[?47h", "\x1b[?47l"), ("\x1b[?1047h", "\x1b[?1047l")] {
+            let s = session();
+            s.feed(b"user@host:~$ ls\r\nfile1  file2\r\nuser@host:~$ screen\r\n");
+            let before = text(&s);
+            s.feed(enter.as_bytes());
+            s.feed(b"\x1b[H\x1b[2Jinside screen");
+            s.feed(leave.as_bytes());
+            s.feed(b"[screen is terminating]\r\n");
+            let after = text(&s);
+            assert!(after.contains("file1  file2"), "{enter}: shell output lost: {after:?} (before {before:?})");
+        }
+    }
+}
+
+#[cfg(test)]
+mod screen_capture_tests {
+    use super::*;
+    use alacritty_terminal::index::{Column, Line, Point};
+
+    fn text(s: &TerminalSession) -> String {
+        let t = s.term.lock().unwrap();
+        (0..t.screen_lines() as i32)
+            .map(|r| (0..t.columns()).map(|c| t.grid()[Point::new(Line(r), Column(c))].c).collect::<String>().trim_end().to_string())
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    /// Bytes GNU screen 4.09 really sends on start and exit under TERM=xterm-256color,
+    /// captured with `script`. Starting and leaving it must not wipe the shell's output.
+    #[test]
+    fn gnu_screen_does_not_wipe_the_shell() {
+        let s = TerminalSession::detached(TerminalSize { cols: 40, rows: 6 }, Arc::new(|| {}));
+        s.feed(b"user@host:~$ echo kept\r\nkept\r\nuser@host:~$ screen\r\n");
+        let capture = b"\x1b[!p\x1b[?3;4l\x1b[4l\x1b>\x1b[?1049h\x1b[22;0;0t\x1b[4l\x1b[?1h\x1b=\x1b[0m\x1b(B\x1b[1;24r\x1b[H\x1b[2J\x1b[H\x1b[2Jinside\r\n\x1b[?1l\x1b>\x1b[24;1H\r\n\x1b[?1049l\x1b[23;0;0t[screen is terminating]\r\n";
+        s.feed(capture);
+        let after = text(&s);
+        assert!(after.contains("kept"), "shell output was wiped: {after:?}");
+        assert!(after.contains("[screen is terminating]"), "{after:?}");
+    }
+}
+
+

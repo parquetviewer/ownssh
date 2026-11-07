@@ -15,9 +15,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
-pub const PROXY_HOST: &str = "127.0.0.1";
-pub const PROXY_PORT: u16 = 2081;
-pub const PROXY_LABEL: &str = "127.0.0.1:2081";
+pub const DEFAULT_PROXY_HOST: &str = "127.0.0.1";
+pub const DEFAULT_PROXY_PORT: u16 = 2081;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1000);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -103,6 +102,78 @@ async fn socks_connect(sock: &mut TcpStream, host: &str, port: u16) -> Result<()
     Ok(())
 }
 
+// ---- Settings ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyMode {
+    /// Use the proxy when something is listening on it, connect directly otherwise.
+    Auto,
+    /// Never use a proxy.
+    Off,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ProxySettings {
+    pub mode: ProxyMode,
+    pub host: String,
+    pub port: u16,
+}
+
+impl Default for ProxySettings {
+    fn default() -> Self {
+        ProxySettings { mode: ProxyMode::Auto, host: DEFAULT_PROXY_HOST.into(), port: DEFAULT_PROXY_PORT }
+    }
+}
+
+impl ProxySettings {
+    pub fn address(&self) -> String {
+        format!("{}:{}", self.host.trim(), self.port)
+    }
+
+    fn file(dir: &std::path::Path) -> std::path::PathBuf {
+        dir.join("settings.json")
+    }
+
+    pub fn load(dir: &std::path::Path) -> ProxySettings {
+        #[derive(serde::Deserialize, Default)]
+        struct File {
+            proxy: Option<ProxySettings>,
+        }
+        std::fs::read(Self::file(dir))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<File>(&b).ok())
+            .and_then(|f| f.proxy)
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        let json = serde_json::json!({ "proxy": self });
+        crate::durable::write_file_durable(&Self::file(dir), serde_json::to_string_pretty(&json)?.as_bytes())
+    }
+}
+
+static SETTINGS: std::sync::RwLock<Option<ProxySettings>> = std::sync::RwLock::new(None);
+
+/// The settings in force; changed at runtime, so the next connection picks them up.
+pub fn settings() -> ProxySettings {
+    SETTINGS.read().unwrap().clone().unwrap_or_default()
+}
+
+pub fn set_settings(s: ProxySettings) {
+    *SETTINGS.write().unwrap() = Some(s);
+}
+
+/// "127.0.0.1:2081" — how the proxy is named in messages.
+pub fn label() -> String {
+    settings().address()
+}
+
+/// Whether something accepts connections on the proxy address right now.
+pub async fn is_listening(s: &ProxySettings) -> bool {
+    reach_proxy(&s.address()).await.is_some()
+}
+
 /// Opens a TCP connection to the proxy, or None when nothing listens there.
 async fn reach_proxy(addr: &str) -> Option<TcpStream> {
     match timeout(PROBE_TIMEOUT, TcpStream::connect(addr)).await {
@@ -113,7 +184,11 @@ async fn reach_proxy(addr: &str) -> Option<TcpStream> {
 
 /// Decides how to reach host:port and, for the proxy, opens the tunnel.
 pub async fn open_route(host: &str, port: u16) -> Result<Route> {
-    open_route_via(&format!("{PROXY_HOST}:{PROXY_PORT}"), PROXY_LABEL, host, port).await
+    let s = settings();
+    if s.mode == ProxyMode::Off {
+        return Ok(Route { stream: None, proxy: None });
+    }
+    open_route_via(&s.address(), &s.address(), host, port).await
 }
 
 pub async fn open_route_via(proxy_addr: &str, label: &str, host: &str, port: u16) -> Result<Route> {
@@ -220,5 +295,45 @@ mod tests {
         let (addr, _task) = mock_proxy(0).await;
         let route = open_route_via(&addr, "mock", "localhost", 22).await.unwrap();
         assert!(route.stream.is_none());
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn settings_round_trip_and_default() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(ProxySettings::load(dir.path()), ProxySettings::default());
+        assert_eq!(ProxySettings::default().address(), "127.0.0.1:2081");
+        let s = ProxySettings { mode: ProxyMode::Off, host: "10.0.0.2".into(), port: 1080 };
+        s.save(dir.path()).unwrap();
+        assert_eq!(ProxySettings::load(dir.path()), s);
+    }
+
+    #[tokio::test]
+    async fn off_means_direct_even_if_something_listens() {
+        // Serialised with other tests that touch the global through a unique port
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let s = ProxySettings { mode: ProxyMode::Off, host: "127.0.0.1".into(), port };
+        assert!(is_listening(&s).await);
+        set_settings(s);
+        let route = open_route("example.com", 22).await.unwrap();
+        assert!(route.stream.is_none() && route.proxy.is_none());
+        set_settings(ProxySettings::default());
+    }
+
+    /// Needs the real local proxy: `cargo test -- --ignored real_proxy`.
+    #[tokio::test]
+    #[ignore]
+    async fn real_proxy_carries_an_ssh_handshake() {
+        set_settings(ProxySettings::default());
+        let mut route = open_route("github.com", 22).await.expect("route");
+        assert!(route.proxy.is_some(), "nothing is listening on the proxy port");
+        let mut banner = [0u8; 8];
+        route.stream.as_mut().unwrap().read_exact(&mut banner).await.unwrap();
+        assert_eq!(&banner[..4], b"SSH-");
     }
 }

@@ -260,6 +260,7 @@ pub enum Icon {
     Warn,
     Swap,
     Terminal,
+    Gear,
 }
 
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -346,6 +347,15 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             line(&[(10.5, 2.5), (13.0, 5.0), (10.5, 7.5)]);
             line(&[(13.5, 11.0), (3.0, 11.0)]);
             line(&[(5.5, 8.5), (3.0, 11.0), (5.5, 13.5)]);
+        }
+        Icon::Gear => {
+            painter.circle_stroke(c, 2.4 * s, stroke);
+            painter.circle_stroke(c, 5.0 * s, stroke);
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                let (sin, cos) = a.sin_cos();
+                painter.line_segment([c + Vec2::new(cos, sin) * 5.0 * s, c + Vec2::new(cos, sin) * 7.2 * s], Stroke::new((2.2 * s).max(1.5), color));
+            }
         }
         Icon::Terminal => {
             rr(1.5, 2.5, 14.5, 13.5, 2.0);

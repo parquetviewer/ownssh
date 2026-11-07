@@ -14,6 +14,7 @@ pub mod proxy;
 pub mod sftp;
 pub mod ssh;
 pub mod sync;
+pub mod stream_filter;
 pub mod sync_model;
 pub mod terminal;
 pub mod transfer;

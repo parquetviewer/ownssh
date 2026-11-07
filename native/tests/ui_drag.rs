@@ -1,0 +1,203 @@
+//! Drives the real window through egui frames with synthetic pointer input.
+
+use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+use ownssh::core::Core;
+use ownssh::events::Notifier;
+use ownssh::ui::app::OwnSshApp;
+use ownssh::ui::layout::{Dir, TabSpec};
+use ownssh::vault::MemoryKeyStore;
+use std::sync::Arc;
+
+struct Harness {
+    ctx: egui::Context,
+    app: OwnSshApp,
+    time: f64,
+    _rt: tokio::runtime::Runtime,
+    _dir: tempfile::TempDir,
+}
+
+impl Harness {
+    fn new() -> Harness {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (events, rx) = Notifier::new(Arc::new(|| {}));
+        let (core, _) = Core::new(rt.handle().clone(), dir.path().to_path_buf(), Box::new(MemoryKeyStore::new()), events).unwrap();
+        let ctx = egui::Context::default();
+        let app = OwnSshApp::new(core, rx, None, &ctx);
+        Harness { ctx, app, time: 0.0, _rt: rt, _dir: dir }
+    }
+
+    fn frame(&mut self, events: Vec<Event>) {
+        self.time += 0.05;
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.0);
+        let app = &mut self.app;
+        let mut out = self.ctx.run_ui(input, |ui| app.draw(ui));
+        out.textures_delta.clear();
+    }
+
+    fn mv(&mut self, x: f32, y: f32) {
+        self.frame(vec![Event::PointerMoved(Pos2::new(x, y))]);
+    }
+
+    fn button(&mut self, x: f32, y: f32, pressed: bool) {
+        self.frame(vec![Event::PointerButton { pos: Pos2::new(x, y), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+    }
+
+    /// Press at `from`, move in steps, release at `to` — the way a hand does it.
+    fn drag(&mut self, from: (f32, f32), to: (f32, f32)) {
+        self.mv(from.0, from.1);
+        self.mv(from.0, from.1);
+        self.button(from.0, from.1, true);
+        let steps = 12;
+        for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            self.mv(from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+        }
+        self.mv(to.0, to.1);
+        self.button(to.0, to.1, false);
+        self.mv(to.0, to.1);
+    }
+}
+
+fn two_panes(h: &mut Harness) -> (u64, u64, u64, u64) {
+    let local = |_h: &mut Harness| TabSpec::Local(Some(ownssh::local_fs::to_display_path(&std::env::temp_dir())));
+    let p1 = h.app.layout().active_pane;
+    let a = local(h);
+    let t1 = h.app.layout_mut().open_tab(p1, a);
+    let b = local(h);
+    let t2 = h.app.layout_mut().open_tab(p1, b);
+    let c = local(h);
+    let t3 = h.app.layout_mut().split_and_open(p1, Dir::H, c);
+    let p2 = h.app.layout().active_pane;
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    let _ = t3;
+    (p1, p2, t1, t2)
+}
+
+#[test]
+fn a_tab_dragged_onto_another_pane_moves_there() {
+    let mut h = Harness::new();
+    let (p1, p2, t1, t2) = two_panes(&mut h);
+    assert_eq!(h.app.layout().leaf(p1).unwrap().tabs.len(), 2);
+    assert_eq!(h.app.layout().leaf(p2).unwrap().tabs.len(), 1);
+
+    // Tabs in the left pane start right of the sidebar; the right pane begins mid-window
+    // Second tab of the left pane is at x ≈ 237 + 180 + 90
+    h.drag((237.0 + 180.0 + 60.0, 16.0), (1100.0, 16.0));
+
+    let left: Vec<_> = h.app.layout().leaf(p1).unwrap().tabs.iter().map(|t| t.id).collect();
+    let right: Vec<_> = h.app.layout().leaf(p2).unwrap().tabs.iter().map(|t| t.id).collect();
+    assert_eq!(left, [t1], "left pane should keep only the first tab");
+    assert!(right.contains(&t2), "the dragged tab should have landed in the right pane: {right:?}");
+}
+
+#[test]
+fn a_tab_dropped_on_the_body_of_another_pane_moves_there() {
+    let mut h = Harness::new();
+    let (p1, p2, _t1, t2) = two_panes(&mut h);
+    h.drag((237.0 + 180.0 + 60.0, 16.0), (1000.0, 400.0));
+    let right: Vec<_> = h.app.layout().leaf(p2).unwrap().tabs.iter().map(|t| t.id).collect();
+    assert!(right.contains(&t2), "dropping on the pane body should move the tab: {right:?}");
+    assert_eq!(h.app.layout().leaf(p1).unwrap().tabs.len(), 1);
+}
+
+#[test]
+fn a_tab_can_be_reordered_within_its_pane() {
+    let mut h = Harness::new();
+    let (p1, _p2, t1, t2) = two_panes(&mut h);
+    // Drag the second tab to the left half of the first
+    h.drag((237.0 + 180.0 + 60.0, 16.0), (237.0 + 20.0, 16.0));
+    let order: Vec<_> = h.app.layout().leaf(p1).unwrap().tabs.iter().map(|t| t.id).collect();
+    assert_eq!(order, [t2, t1]);
+}
+
+// ---- Sidebar cards ----
+
+use ownssh::types::{AuthType, ServerConfig};
+use ownssh::ui::layout::TabKind;
+
+fn add_server(h: &mut Harness, name: &str) -> String {
+    let s = ServerConfig {
+        id: format!("id-{name}"),
+        name: name.into(),
+        host: "203.0.113.10".into(),
+        port: 22,
+        username: "root".into(),
+        auth_type: AuthType::Password,
+        created_at: 1,
+        updated_at: 1,
+        ..Default::default()
+    };
+    h.app.add_server(&s);
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    s.id
+}
+
+fn card_rect(h: &Harness, id: &str) -> Rect {
+    h.ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(("card-rect", id)))).expect("card was drawn")
+}
+
+fn click(h: &mut Harness, p: Pos2) {
+    h.mv(p.x, p.y);
+    h.button(p.x, p.y, true);
+    h.button(p.x, p.y, false);
+    h.mv(p.x, p.y);
+}
+
+/// Hover the card first, as a hand does, then travel to one of its small buttons.
+fn click_card_button(h: &mut Harness, id: &str, from_right: f32) {
+    let card = card_rect(h, id);
+    let inner = card.shrink2(egui::vec2(4.0, 2.0));
+    h.mv(inner.center().x, inner.center().y);
+    h.mv(inner.center().x, inner.center().y);
+    let target = Pos2::new(inner.right() - from_right, inner.center().y);
+    // A few steps along the way: the buttons must still be there at every one of them
+    for i in 1..=6 {
+        let t = i as f32 / 6.0;
+        h.mv(inner.center().x + (target.x - inner.center().x) * t, target.y);
+    }
+    h.button(target.x, target.y, true);
+    h.button(target.x, target.y, false);
+    h.mv(target.x, target.y);
+}
+
+#[test]
+fn the_edit_button_on_a_card_opens_the_form() {
+    let mut h = Harness::new();
+    let id = add_server(&mut h, "prod");
+    click_card_button(&mut h, &id, 14.0);
+    assert!(h.app.server_form_open(), "pencil did nothing");
+    assert!(h.app.layout().root.tabs().is_empty(), "the card itself must not have opened a terminal");
+}
+
+#[test]
+fn the_sftp_button_on_a_card_opens_an_sftp_tab() {
+    let mut h = Harness::new();
+    let id = add_server(&mut h, "prod");
+    click_card_button(&mut h, &id, 38.0);
+    let tabs = h.app.layout().root.tabs();
+    assert_eq!(tabs.len(), 1, "no tab opened");
+    assert_eq!(tabs[0].kind, TabKind::Sftp);
+}
+
+#[test]
+fn clicking_the_card_opens_a_terminal_even_over_the_address_text() {
+    let mut h = Harness::new();
+    let id = add_server(&mut h, "prod");
+    let card = card_rect(&h, &id);
+    // The user@host line: used to be selectable text that swallowed the click
+    click(&mut h, Pos2::new(card.left() + 90.0, card.center().y + 10.0));
+    let tabs = h.app.layout().root.tabs();
+    assert_eq!(tabs.len(), 1, "click on the address line did not connect");
+    assert_eq!(tabs[0].kind, TabKind::Terminal);
+}

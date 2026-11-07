@@ -1,7 +1,7 @@
 //! The application window: sidebar on the left, the split tree of panes on the
 //! right, and whatever modal is open on top.
 
-use super::dialogs::{FormResult, HostKeyPrompt, ServerForm, SyncOutcome, SyncSettings};
+use super::dialogs::{FormResult, HostKeyPrompt, ServerForm, SettingsDialog, SettingsOutcome, SyncOutcome, SyncSettings};
 use super::file_pane::{self, Backend, FilePane};
 use super::layout::{Dir, Id, Layout, Leaf, Node, Tab, TabKind, TabSpec};
 use super::sidebar::{self, ServerDrag, SidebarAction, SidebarState};
@@ -60,6 +60,7 @@ pub struct OwnSshApp {
     sidebar: SidebarState,
     form: Option<ServerForm>,
     sync: Option<SyncSettings>,
+    settings: Option<SettingsDialog>,
     host_keys: VecDeque<HostKeyPrompt>,
     confirm_delete: Option<ServerConfig>,
     picked_tx: Sender<Picked>,
@@ -84,6 +85,7 @@ impl OwnSshApp {
             sidebar: SidebarState::default(),
             form: None,
             sync: None,
+            settings: None,
             host_keys: VecDeque::new(),
             confirm_delete: None,
             picked_tx,
@@ -329,7 +331,7 @@ impl OwnSshApp {
         match active_tab {
             Some(tab) => match self.contents.get_mut(&tab.id) {
                 Some(Content::Term(t)) => {
-                    let dialog_open = self.form.is_some() || self.sync.is_some() || !self.host_keys.is_empty();
+                    let dialog_open = self.form.is_some() || self.sync.is_some() || self.settings.is_some() || !self.host_keys.is_empty();
                     t.show(&mut child, active_pane, !dialog_open);
                 }
                 Some(Content::Files(f)) => f.show(&mut child),
@@ -355,7 +357,20 @@ impl OwnSshApp {
             ui.painter().rect_stroke(body.shrink(2.0), CornerRadius::same(6), Stroke::new(2.0, ACCENT), StrokeKind::Inside);
             let _ = drag;
         }
-        if let Some(drag) = drop_zone.dnd_release_payload::<ServerDrag>() {
+        // A tab let go over the body of another pane lands at the end of its tabs
+        // Read from the drag itself and the pointer, not from a widget under the pointer: the
+        // pane content sits there and would swallow the hover.
+        if let Some(drag) = DragAndDrop::payload::<TabDrag>(ui.ctx()) {
+            if drag.from != leaf.id && ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| body.contains(p)) {
+                ui.painter().rect_filled(body, CornerRadius::ZERO, with_alpha(ACCENT, 28));
+                ui.painter().rect_stroke(body.shrink(2.0), CornerRadius::same(6), Stroke::new(2.0, ACCENT), StrokeKind::Inside);
+                if ui.input(|i| i.pointer.any_released()) {
+                    DragAndDrop::clear_payload(ui.ctx());
+                    self.actions.push(Action::MoveTab { tab: drag.tab, from: drag.from, to: leaf.id, index: None });
+                }
+            }
+        }
+        if let Some(drag) = super::take_drop::<ServerDrag>(&drop_zone) {
             self.actions.push(Action::OpenServerTab { pane: leaf.id, server_id: drag.server_id.clone(), kind: TabKind::Terminal });
         }
 
@@ -549,6 +564,7 @@ impl OwnSshApp {
                 SidebarAction::NewServer => self.form = Some(ServerForm::new(None)),
                 SidebarAction::OpenLocal => self.actions.push(Action::OpenLocal { pane, split: None }),
                 SidebarAction::OpenSync => self.sync = Some(SyncSettings::new(&self.core)),
+                SidebarAction::OpenSettings => self.settings = Some(SettingsDialog::new()),
             }
         }
         let _ = ctx;
@@ -567,6 +583,12 @@ impl OwnSshApp {
                     self.reload_servers();
                     self.core.schedule_sync(2000);
                 }
+            }
+        }
+
+        if let Some(settings) = &mut self.settings {
+            if let SettingsOutcome::Close = settings.show(ctx, &self.core) {
+                self.settings = None;
             }
         }
 
@@ -647,6 +669,41 @@ mod theme {
 
 impl eframe::App for OwnSshApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Terminals first, so their sessions say goodbye before the runtime goes
+        self.contents.clear();
+        self.core.shutdown();
+    }
+}
+
+impl OwnSshApp {
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    pub fn layout_mut(&mut self) -> &mut Layout {
+        &mut self.layout
+    }
+
+    pub fn servers(&self) -> &[ServerConfig] {
+        &self.servers
+    }
+
+    pub fn server_form_open(&self) -> bool {
+        self.form.is_some()
+    }
+
+    /// Saves a server, as the form would.
+    pub fn add_server(&mut self, server: &ServerConfig) {
+        let _ = self.core.vault.save_server(server);
+        self.reload_servers();
+    }
+
+    /// One frame of the whole window.
+    pub fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.pump_events(&ctx);
         self.sync_contents(&ctx);
@@ -655,7 +712,7 @@ impl eframe::App for OwnSshApp {
         let mut side_actions = vec![];
         egui::Panel::left("sidebar")
             .resizable(true)
-            .default_size(236.0)
+            .default_size(std::env::var("OWNSSH_SIDEBAR").ok().and_then(|v| v.parse().ok()).unwrap_or(236.0))
             .size_range(190.0..=720.0)
             .frame(egui::Frame::new().fill(BG2).stroke(Stroke::new(1.0, BORDER)))
             .show(ui, |ui| {
@@ -673,12 +730,6 @@ impl eframe::App for OwnSshApp {
         self.modals(&ctx);
         self.apply_actions(&ctx);
         self.take_screenshot(&ctx);
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Terminals first, so their sessions say goodbye before the runtime goes
-        self.contents.clear();
-        self.core.shutdown();
     }
 }
 

@@ -3,7 +3,7 @@
 //! another one somewhere else.
 
 use crate::known_hosts::KnownHosts;
-use crate::proxy::{self, PROXY_LABEL};
+use crate::proxy;
 use crate::types::{AuthType, ServerConfig};
 use russh::client::{self, KeyboardInteractiveAuthResponse};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key, HashAlg};
@@ -109,7 +109,7 @@ fn client_config() -> Arc<client::Config> {
 pub async fn connect(server: &ServerConfig, hosts: Arc<KnownHosts>) -> Result<Connection, SshError> {
     let route = proxy::open_route(&server.host, server.port)
         .await
-        .map_err(|e| SshError { kind: ErrorKind::Other, message: format!("{e:#}"), proxy: Some(PROXY_LABEL.into()) })?;
+        .map_err(|e| SshError { kind: ErrorKind::Other, message: format!("{e:#}"), proxy: Some(proxy::label()) })?;
     let via = route.proxy.clone();
 
     let result = handshake(server, hosts, route).await;

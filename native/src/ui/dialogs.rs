@@ -544,3 +544,109 @@ impl HostKeyPrompt {
         }
     }
 }
+
+// ------------------------------------------------------------------- settings
+
+pub struct SettingsDialog {
+    settings: crate::proxy::ProxySettings,
+    port: String,
+    test: Option<Pending<bool>>,
+    test_result: Option<String>,
+}
+
+pub enum SettingsOutcome {
+    Open,
+    Close,
+}
+
+impl SettingsDialog {
+    pub fn new() -> SettingsDialog {
+        let settings = crate::proxy::settings();
+        SettingsDialog { port: settings.port.to_string(), settings, test: None, test_result: None }
+    }
+
+    fn current(&self) -> crate::proxy::ProxySettings {
+        crate::proxy::ProxySettings {
+            port: self.port.trim().parse().unwrap_or(self.settings.port),
+            host: self.settings.host.trim().to_string(),
+            mode: self.settings.mode,
+        }
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context, core: &Arc<Core>) -> SettingsOutcome {
+        use crate::proxy::ProxyMode;
+        let mut outcome = SettingsOutcome::Open;
+
+        if let Some(p) = &self.test {
+            if let Some(listening) = p.take() {
+                self.test = None;
+                let addr = self.current().address();
+                self.test_result = Some(if listening { format!("Something is listening on {addr}") } else { format!("Nothing is listening on {addr}") });
+            }
+        }
+
+        modal("Settings").show(ctx, |ui| {
+            ui.set_width(440.0);
+            field_label(ui, "Connection proxy (SOCKS5)");
+            ui.label(
+                RichText::new(
+                    "Every SSH connection goes through this proxy. It is checked per connection, so starting or stopping \
+                     it takes effect on the next connect. Connections to this machine never use it.",
+                )
+                .color(TEXT_DIM)
+                .size(11.5),
+            );
+            ui.add_space(6.0);
+            ui.radio_value(&mut self.settings.mode, ProxyMode::Auto, "Use it when it is running, connect directly otherwise");
+            ui.radio_value(&mut self.settings.mode, ProxyMode::Off, "Never use a proxy");
+            ui.add_space(6.0);
+
+            ui.add_enabled_ui(self.settings.mode == ProxyMode::Auto, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        field_label(ui, "Address");
+                        ui.add(egui::TextEdit::singleline(&mut self.settings.host).desired_width(280.0));
+                    });
+                    ui.vertical(|ui| {
+                        field_label(ui, "Port");
+                        ui.add(egui::TextEdit::singleline(&mut self.port).desired_width(80.0));
+                    });
+                });
+                ui.horizontal(|ui| {
+                    let busy = self.test.is_some();
+                    if ui.add_enabled(!busy, egui::Button::new(if busy { "Checking…" } else { "Check it is running" })).clicked() {
+                        let s = self.current();
+                        self.test_result = None;
+                        self.test = Some(Pending::spawn(core, ctx, async move { crate::proxy::is_listening(&s).await }));
+                    }
+                    if let Some(r) = &self.test_result {
+                        let ok = r.starts_with("Something");
+                        ui.label(RichText::new(r).color(if ok { GREEN } else { YELLOW }).size(11.5));
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let port_ok = self.port.trim().parse::<u16>().is_ok() && !self.settings.host.trim().is_empty();
+                if ui.add_enabled(port_ok || self.settings.mode == ProxyMode::Off, egui::Button::new(RichText::new("Save").color(Color32::BLACK)).fill(ACCENT)).clicked() {
+                    let s = self.current();
+                    crate::proxy::set_settings(s.clone());
+                    if let Err(e) = s.save(core.vault.dir()) {
+                        self.test_result = Some(format!("Could not save: {e}"));
+                    } else {
+                        outcome = SettingsOutcome::Close;
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    outcome = SettingsOutcome::Close;
+                }
+            });
+        });
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            outcome = SettingsOutcome::Close;
+        }
+        outcome
+    }
+}

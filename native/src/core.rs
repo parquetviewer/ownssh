@@ -43,6 +43,7 @@ impl Core {
         events: Notifier,
     ) -> Result<(Arc<Core>, Option<anyhow::Error>)> {
         let _guard = rt.enter();
+        crate::proxy::set_settings(crate::proxy::ProxySettings::load(&data_dir));
         let vault = Vault::new(data_dir.clone(), keys);
         // Without the vault every credential read fails — the UI says so once, loudly.
         let vault_error = vault.init().err();

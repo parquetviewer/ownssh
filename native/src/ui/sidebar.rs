@@ -2,7 +2,7 @@
 
 use super::theme::*;
 use crate::types::ServerConfig;
-use eframe::egui::{self, Align, CornerRadius, FontId, Layout, PointerButton, RichText, Sense, Stroke, StrokeKind, Vec2};
+use eframe::egui::{self, Align, CornerRadius, FontId, Layout, PointerButton, RichText, Sense, Vec2};
 
 /// Dragged from the list onto a pane to open a terminal there.
 #[derive(Clone)]
@@ -18,6 +18,7 @@ pub enum SidebarAction {
     NewServer,
     OpenLocal,
     OpenSync,
+    OpenSettings,
 }
 
 #[derive(Default)]
@@ -69,27 +70,104 @@ fn search_hint(query: &str) -> Option<&'static str> {
     }
 }
 
-/// Draws `text` with the part matching `query` picked out.
-fn highlighted(ui: &mut egui::Ui, text: &str, query: &str, base: egui::Color32, size: f32) {
+/// Wider than this the list turns into a grid of tiles, as in the Electron build.
+const GRID_FROM: f32 = 380.0;
+
+/// A line of text with the part matching `query` picked out, painted rather than
+/// added as a label: a label can be selected with the mouse, and then it takes
+/// the click that was meant for the card.
+fn paint_highlighted(painter: &egui::Painter, pos: egui::Pos2, text: &str, query: &str, base: egui::Color32, size: f32) {
     let q = query.trim().to_lowercase();
     let lower = text.to_lowercase();
-    let mut job = egui::text::LayoutJob::default();
     let font = FontId::proportional(size);
+    let fmt = |color| egui::TextFormat { font_id: font.clone(), color, ..Default::default() };
+    let mut job = egui::text::LayoutJob::default();
     match (q.is_empty(), lower.find(&q)) {
         (false, Some(i)) if text.is_char_boundary(i) && text.is_char_boundary(i + q.len()) => {
-            job.append(&text[..i], 0.0, egui::TextFormat { font_id: font.clone(), color: base, ..Default::default() });
+            job.append(&text[..i], 0.0, fmt(base));
             job.append(
                 &text[i..i + q.len()],
                 0.0,
                 egui::TextFormat { font_id: font.clone(), color: ACCENT, background: with_alpha(ACCENT, 50), ..Default::default() },
             );
-            job.append(&text[i + q.len()..], 0.0, egui::TextFormat { font_id: font, color: base, ..Default::default() });
+            job.append(&text[i + q.len()..], 0.0, fmt(base));
         }
-        _ => job.append(text, 0.0, egui::TextFormat { font_id: font, color: base, ..Default::default() }),
+        _ => job.append(text, 0.0, fmt(base)),
     }
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    ui.add(egui::Label::new(job).truncate());
+    let galley = painter.layout_job(job);
+    painter.galley(pos, galley, base);
+}
+
+fn card(ui: &mut egui::Ui, rect: egui::Rect, s: &ServerConfig, grid: bool, search: &str, actions: &mut Vec<SidebarAction>) {
+    let resp = ui.interact(rect, egui::Id::new(("server-card", &s.id)), Sense::click_and_drag());
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("card-rect", &s.id)), rect));
+    // By pointer position, not by the card's own hover: once the pointer is over one of the
+    // little buttons the card stops being "hovered", and the buttons would vanish under it.
+    let hovered = ui.rect_contains_pointer(rect);
+    let inner = rect.shrink2(Vec2::new(4.0, 2.0));
+    if hovered {
+        ui.painter().rect_filled(inner, CornerRadius::same(8), with_alpha(SURFACE, 200));
+    }
+    let color = server_color(s.color.as_deref());
+    let icon = s.icon.clone().unwrap_or_else(|| icon_for(&s.id).to_string());
+    let badge_size = if grid { 36.0 } else { 28.0 };
+    let badge = egui::Rect::from_min_size(egui::pos2(inner.left() + 8.0, inner.center().y - badge_size / 2.0), Vec2::splat(badge_size));
+    paint_server_badge(ui.painter(), badge, &icon, color);
+
+    let buttons_w = if hovered { 56.0 } else { 6.0 };
+    let text_rect = egui::Rect::from_min_max(
+        egui::pos2(badge.right() + 10.0, inner.top()),
+        egui::pos2(inner.right() - buttons_w, inner.bottom()),
+    );
+    let painter = ui.painter().with_clip_rect(text_rect);
+    let detail = if grid { format!("{}@{}", s.username, s.host) } else { format!("{}@{}:{}", s.username, s.host, s.port) };
+    paint_highlighted(&painter, egui::pos2(text_rect.left(), inner.center().y - 16.0), &s.name, search, TEXT, 13.0);
+    paint_highlighted(&painter, egui::pos2(text_rect.left(), inner.center().y + 2.0), &detail, search, TEXT_DIM, 11.0);
+
+    // SFTP and Edit sit on the card; they are laid over it, so a click on them is theirs
+    let mut on_button = false;
+    if hovered {
+        let sftp = egui::Rect::from_center_size(egui::pos2(inner.right() - 38.0, inner.center().y), Vec2::splat(22.0));
+        let edit = egui::Rect::from_center_size(egui::pos2(inner.right() - 14.0, inner.center().y), Vec2::splat(22.0));
+        for (r, glyph, tip, id) in [(sftp, Icon::Folder, "SFTP", 0u8), (edit, Icon::Edit, "Edit", 1u8)] {
+            let b = ui.interact(r, egui::Id::new(("server-card-btn", &s.id, id)), Sense::click());
+            on_button |= b.hovered();
+            if b.hovered() {
+                ui.painter().rect_filled(r, CornerRadius::same(5), SURFACE2);
+            }
+            paint_icon(ui.painter(), r.shrink(5.0), glyph, if b.hovered() { TEXT } else { TEXT_MID });
+            if b.on_hover_text(tip).clicked() {
+                actions.push(if id == 0 { SidebarAction::OpenSftp(s.id.clone()) } else { SidebarAction::Edit(s.id.clone()) });
+                on_button = true;
+            }
+        }
+    }
+
+    if resp.clicked_by(PointerButton::Primary) && !on_button {
+        actions.push(SidebarAction::OpenTerminal(s.id.clone()));
+    }
+    if resp.drag_started() {
+        resp.dnd_set_drag_payload(ServerDrag { server_id: s.id.clone() });
+    }
+    resp.context_menu(|ui| {
+        if ui.button("Open Terminal").clicked() {
+            actions.push(SidebarAction::OpenTerminal(s.id.clone()));
+            ui.close();
+        }
+        if ui.button("Open SFTP").clicked() {
+            actions.push(SidebarAction::OpenSftp(s.id.clone()));
+            ui.close();
+        }
+        if ui.button("Edit").clicked() {
+            actions.push(SidebarAction::Edit(s.id.clone()));
+            ui.close();
+        }
+        ui.separator();
+        if ui.add(egui::Button::new(RichText::new("Delete").color(RED))).clicked() {
+            actions.push(SidebarAction::Delete(s.id.clone()));
+            ui.close();
+        }
+    });
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut SidebarState, servers: &[ServerConfig], actions: &mut Vec<SidebarAction>) {
@@ -109,6 +187,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut SidebarState, servers: &[ServerConfig
                 if icon_button(ui, Icon::Sync, "Sync between devices").clicked() {
                     actions.push(SidebarAction::OpenSync);
                 }
+                if icon_button(ui, Icon::Gear, "Settings").clicked() {
+                    actions.push(SidebarAction::OpenSettings);
+                }
             });
         });
         ui.add_space(6.0);
@@ -123,78 +204,34 @@ pub fn show(ui: &mut egui::Ui, state: &mut SidebarState, servers: &[ServerConfig
         });
     }
 
+    let grid = ui.available_width() >= GRID_FROM;
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         if servers.is_empty() {
             ui.add_space(20.0);
-            ui.vertical_centered(|ui| ui.label(RichText::new("No servers yet.\nClick ＋ to add one.").color(TEXT_DIM)));
+            ui.vertical_centered(|ui| ui.label(RichText::new("No servers yet.\nClick + to add one.").color(TEXT_DIM)));
         } else if filtered.is_empty() {
             ui.add_space(16.0);
             ui.vertical_centered(|ui| ui.label(RichText::new(format!("No results for “{}”", state.search)).color(TEXT_DIM)));
         }
 
-        for s in filtered {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click_and_drag());
-            let inner = rect.shrink2(Vec2::new(6.0, 2.0));
-            if resp.hovered() {
-                ui.painter().rect_filled(inner, CornerRadius::same(8), with_alpha(SURFACE, 200));
-            }
-            let color = server_color(s.color.as_deref());
-            let icon = s.icon.clone().unwrap_or_else(|| icon_for(&s.id).to_string());
-            let badge = egui::Rect::from_min_size(inner.min + Vec2::new(8.0, 7.0), Vec2::splat(28.0));
-            paint_server_badge(ui.painter(), badge, &icon, color);
-
-            let text_rect = egui::Rect::from_min_max(inner.min + Vec2::new(44.0, 4.0), inner.max - Vec2::new(if resp.hovered() { 62.0 } else { 8.0 }, 4.0));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                highlighted(ui, &s.name, &state.search, TEXT, 13.0);
-                highlighted(ui, &format!("{}@{}:{}", s.username, s.host, s.port), &state.search, TEXT_DIM, 11.0);
-            });
-
-            if resp.hovered() {
-                let sftp = egui::Rect::from_center_size(egui::pos2(inner.right() - 44.0, inner.center().y), Vec2::splat(22.0));
-                let edit = egui::Rect::from_center_size(egui::pos2(inner.right() - 18.0, inner.center().y), Vec2::splat(22.0));
-                for (r, glyph, tip, act) in [(sftp, Icon::Folder, "SFTP", 0), (edit, Icon::Edit, "Edit", 1)] {
-                    let b = ui.interact(r, resp.id.with(act), Sense::click());
-                    if b.hovered() {
-                        ui.painter().rect_filled(r, CornerRadius::same(5), SURFACE2);
-                    }
-                    paint_icon(ui.painter(), r.shrink(5.0), glyph, TEXT_MID);
-                    if b.on_hover_text(tip).clicked() {
-                        actions.push(if act == 0 { SidebarAction::OpenSftp(s.id.clone()) } else { SidebarAction::Edit(s.id.clone()) });
-                    }
+        let width = ui.available_width();
+        if grid {
+            let columns = ((width - 12.0) / 190.0).floor().max(2.0) as usize;
+            let card_w = (width - 12.0) / columns as f32;
+            for row in filtered.chunks(columns) {
+                let (strip, _) = ui.allocate_exact_size(Vec2::new(width, 60.0), Sense::hover());
+                for (i, s) in row.iter().enumerate() {
+                    let r = egui::Rect::from_min_size(egui::pos2(strip.left() + 6.0 + i as f32 * card_w, strip.top()), Vec2::new(card_w, 60.0));
+                    card(ui, r, s, true, &state.search, actions);
                 }
             }
-
-            // The two little buttons sit on top of the card; a click on them is not a click on it
-            let on_buttons = resp.hover_pos().is_some_and(|p| p.x > inner.right() - 62.0);
-            if resp.clicked_by(PointerButton::Primary) && !on_buttons {
-                actions.push(SidebarAction::OpenTerminal(s.id.clone()));
+        } else {
+            for s in filtered {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 44.0), Sense::hover());
+                card(ui, rect, s, false, &state.search, actions);
             }
-            if resp.drag_started() {
-                resp.dnd_set_drag_payload(ServerDrag { server_id: s.id.clone() });
-            }
-            resp.context_menu(|ui| {
-                if ui.button("Open Terminal").clicked() {
-                    actions.push(SidebarAction::OpenTerminal(s.id.clone()));
-                    ui.close();
-                }
-                if ui.button("Open SFTP").clicked() {
-                    actions.push(SidebarAction::OpenSftp(s.id.clone()));
-                    ui.close();
-                }
-                if ui.button("Edit").clicked() {
-                    actions.push(SidebarAction::Edit(s.id.clone()));
-                    ui.close();
-                }
-                ui.separator();
-                if ui.add(egui::Button::new(RichText::new("Delete").color(RED))).clicked() {
-                    actions.push(SidebarAction::Delete(s.id.clone()));
-                    ui.close();
-                }
-            });
         }
     });
-    let _ = (Stroke::NONE, StrokeKind::Inside);
 }
 
 #[cfg(test)]

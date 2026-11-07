@@ -35,3 +35,15 @@ impl<T: Send + 'static> Pending<T> {
         self.0.lock().unwrap().take()
     }
 }
+
+/// `Response::dnd_release_payload`, minus a trap: egui's `take_payload` removes whatever
+/// payload is there *before* checking its type, so asking for the wrong type destroys
+/// someone else's drag. Every pane asks on the release frame, so without this the first
+/// pane drawn would eat a tab dropped on the second one.
+pub fn take_drop<T: std::any::Any + Send + Sync>(resp: &eframe::egui::Response) -> Option<Arc<T>> {
+    if eframe::egui::DragAndDrop::has_payload_of_type::<T>(&resp.ctx) {
+        resp.dnd_release_payload::<T>()
+    } else {
+        None
+    }
+}

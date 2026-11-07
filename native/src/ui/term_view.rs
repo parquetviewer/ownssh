@@ -372,6 +372,21 @@ impl TerminalView {
                         session.input(bytes);
                     }
                 }
+                // egui turns Ctrl+C / Ctrl+X into Copy / Cut events and sends no key press
+                // for them, so the shell would never get its interrupt. Plain Ctrl+C is
+                // SIGINT; Ctrl+Shift+C (and Cmd+C on a Mac) is the clipboard.
+                Event::Copy | Event::Cut if focused => {
+                    let m = ui.input(|i| i.modifiers);
+                    let is_cut = matches!(event, Event::Cut);
+                    if m.ctrl && !m.shift && !m.mac_cmd {
+                        term.lock().unwrap().scroll_display(Scroll::Bottom);
+                        session.input(vec![if is_cut { 0x18 } else { 0x03 }]);
+                    } else if !is_cut {
+                        if let Some(text) = term.lock().unwrap().selection_to_string() {
+                            ui.ctx().copy_text(text);
+                        }
+                    }
+                }
                 Event::Text(text) if focused => {
                     // Alt+letter arrives as a key event with an ESC prefix; the text
                     // that comes with it must not be sent a second time.
