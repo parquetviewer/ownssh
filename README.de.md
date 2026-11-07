@@ -70,9 +70,13 @@ Rechners, in das sich all das ablegen lässt.
   damit der Fortschrittsbalken etwas aussagt; die Zeile nennt die Datei, die gerade läuft, und die noch
   ausstehenden Bytes.
 - **Hochladen per Drag & Drop**, Ordner eingeschlossen. Rekursive Uploads berichten genauso.
-- **`__pycache__` reist in keine der beiden Richtungen** — weder auf einen Server noch von einem
-  herunter, in keiner Tiefe einer Übertragung. Es ist neu erzeugbarer Abfall, und wo immer es landet,
-  ist es Bytecode für einen anderen Interpreter als den am Ziel.
+- **Abhängigkeiten und Build-Caches reisen in keine Richtung** — `node_modules`, `venv` / `.venv`,
+  `__pycache__`, `.next`, `.pytest_cache` und Ähnliches bleiben in jeder Tiefe einer Übertragung
+  zurück: nicht auf einen Server, nicht herunter, nicht zwischen Servern. Sie werden am Ziel per Befehl
+  neu erzeugt (`npm install`, `pip install -r requirements.txt`), kosten Minuten auf der Leitung und
+  enthalten, wo immer sie landen, Binärdateien für einen anderen Rechner. Wählt man einen davon allein
+  aus, nennt die App den Grund, statt einen Speichern-Dialog zu öffnen. Namen, die echte Daten sein
+  können — `build`, `dist`, `env` —, werden weiterhin übertragen.
 - **Eine entfernte Datei lokal öffnen**, im Editor Ihrer Wahl bearbeiten — OwnSSH bemerkt das Speichern
   und bietet an, sie zurückzuschreiben. Atomar: Auf dem Server liegt nie eine halb geschriebene Datei.
 - Umbenennen, Ordner anlegen und rekursives Löschen hinter einer Rückfrage. Symlinks werden nicht aufgelöst.

@@ -63,9 +63,13 @@ drop things into.
 - **Folders download too**, recursively. The whole tree is measured first, so the progress bar means
   something, and the row names the file that is moving and the bytes still to go.
 - **Drag and drop uploads**, folders included. Recursive uploads report the same way.
-- **`__pycache__` never travels, in either direction** — not up to a server, not down from one, at any
-  depth of a transfer. It is regenerated build junk, and wherever it lands it is bytecode compiled for
-  an interpreter that is not the one at the destination.
+- **Dependencies and build caches never travel, in either direction** — `node_modules`, `venv` /
+  `.venv`, `__pycache__`, `.next`, `.pytest_cache` and the like are left behind at any depth of a
+  transfer: not up to a server, not down from one, not between servers. They are rebuilt by a command
+  where they are needed (`npm install`, `pip install -r requirements.txt`), cost minutes on the wire,
+  and wherever they land they hold binaries built for another machine. Pick one on its own and you are
+  told why instead of being sent to a save dialog. Names that could be real data — `build`, `dist`,
+  `env` — still move.
 - **Open a remote file locally**, edit it in whatever editor you like, and OwnSSH notices the save and
   offers to push it back — atomically, never a half-written file on the server.
 - Rename, create folders, and recursive delete behind a confirmation. Symlinks are not followed.

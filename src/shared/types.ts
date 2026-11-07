@@ -1,10 +1,41 @@
 /**
  * Directory names that never travel in either direction, at any depth of a
- * transfer. Regenerated build junk: it costs time on the wire, and wherever it
- * lands it is worse than useless — stale bytecode compiled for an interpreter
- * that is not the one at the destination.
+ * transfer. Everything here is rebuilt by a command at the destination: it
+ * costs minutes on the wire — node_modules alone is tens of thousands of
+ * files — and wherever it lands it is worse than useless, holding binaries
+ * and bytecode built for another machine, OS or interpreter.
+ *
+ * Only names that mean nothing else. `build`, `dist`, `target`, `env` or
+ * `.cache` can just as well be somebody's real data, so they still move.
  */
-export const NEVER_TRANSFERRED_DIRS: ReadonlySet<string> = new Set(['__pycache__'])
+export const NEVER_TRANSFERRED_DIRS: ReadonlySet<string> = new Set([
+  // JavaScript: `npm install` / `yarn` / `pnpm install`
+  'node_modules',
+  'bower_components',
+  // Framework build caches, rebuilt on the next dev or build run
+  '.next',
+  '.nuxt',
+  '.svelte-kit',
+  '.turbo',
+  '.parcel-cache',
+  // Python: `python -m venv` + `pip install -r requirements.txt`
+  'venv',
+  '.venv',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
+  '.tox',
+  '.nox',
+  '.ipynb_checkpoints',
+])
+
+/** Shown when a transfer leaves some of these behind. */
+export function neverTransferredNote(names: string[]): string {
+  const list = names.join(', ')
+  return `${list} ${names.length === 1 ? 'is' : 'are'} not transferred — `
+    + 'rebuild it where it is needed (npm install, pip install -r requirements.txt …)'
+}
 
 export interface ServerConfig {
   id: string

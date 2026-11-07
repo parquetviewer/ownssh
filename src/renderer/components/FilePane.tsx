@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import {
   ServerConfig, SftpEntry, DragTarget, TransferTarget, ConflictPolicy,
-  NEVER_TRANSFERRED_DIRS,
+  NEVER_TRANSFERRED_DIRS, neverTransferredNote,
 } from '../../shared/types'
 import { FsBackend, remoteBackend, localBackend } from '../fs-backend'
 import {
@@ -64,6 +64,21 @@ function formatDate(ts: number): string {
 }
 
 const baseName = (p: string): string => p.split('/').filter(Boolean).pop() ?? p
+
+/**
+ * Splits off what is never transferred. The main process skips these too, but
+ * only after the user has picked a destination — refusing here answers before
+ * any dialog opens or a drag starts, and says why.
+ */
+function splitNeverTransferred<T extends { path: string }>(targets: T[]): { moving: T[]; refused: string[] } {
+  const moving: T[] = []
+  const refused: string[] = []
+  for (const t of targets) {
+    if (NEVER_TRANSFERRED_DIRS.has(baseName(t.path))) refused.push(baseName(t.path))
+    else moving.push(t)
+  }
+  return { moving, refused }
+}
 
 const newId = (prefix: string) => `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`
 
@@ -268,7 +283,8 @@ export default function FilePane({ server, localPath }: Props) {
 
   const handleDownload = async () => {
     if (!server) return
-    const targets = selectedTargets()
+    const { moving: targets, refused } = splitNeverTransferred(selectedTargets())
+    setError(refused.length > 0 ? neverTransferredNote(refused) : '')
     if (targets.length === 0) return
 
     const label = targets.length === 1 ? baseName(targets[0].path) : `${targets.length} items`
@@ -370,12 +386,17 @@ export default function FilePane({ server, localPath }: Props) {
   }
 
   /**
-   * Asks once for the whole set, or returns 'replace' when nothing clashes.
-   * Answered by whichever side this pane is showing; an upload does its own,
-   * because it needs the per-file answers rather than one verdict.
+   * Asks once for the whole set, or returns 'replace' when nothing clashes. An
+   * upload does its own, because it needs the per-file answers rather than one
+   * verdict.
+   *
+   * `side` is where `dir` lives, said by the caller rather than read off this
+   * pane: a drop into Explorer is run by the server pane it was dragged out of,
+   * and asking that server about `D:/…` only ever got back "No such file".
    */
-  const resolveConflicts = async (dir: string, names: string[]): Promise<ConflictChoice> => {
-    const clashes = backend.kind === 'local'
+  const resolveConflicts = async (side: 'local' | 'remote', dir: string, names: string[]): Promise<ConflictChoice> => {
+    if (side === 'remote' && !server) throw new Error('No server to check against')
+    const clashes = side === 'local'
       ? await window.api.localConflicts(dir, names)
       : await window.api.sftpConflicts(server!, dir, names)
 
@@ -413,7 +434,7 @@ export default function FilePane({ server, localPath }: Props) {
   }
 
   const handleDragStart = (e: React.DragEvent, entry: SftpEntry) => {
-    const targets = dragTargets(entry)
+    let targets = dragTargets(entry)
     if (targets.length === 0) return
 
     // A local pane already holds the bytes — the OS can have them right away.
@@ -422,6 +443,16 @@ export default function FilePane({ server, localPath }: Props) {
       window.api.sftpStartDrag(targets.map(t => t.path)).catch(showError)
       return
     }
+
+    // Whatever is never transferred does not ride along. With nothing else
+    // picked up there is no drag at all, only the reason.
+    const { moving, refused } = splitNeverTransferred(targets)
+    setError(refused.length > 0 ? neverTransferredNote(refused) : '')
+    if (moving.length === 0) {
+      e.preventDefault()
+      return
+    }
+    targets = moving
 
     const staged = stagedRef.current.get(dragKey(targets))
     if (staged) {
@@ -573,7 +604,7 @@ export default function FilePane({ server, localPath }: Props) {
 
     let choice: ConflictChoice
     try {
-      choice = await resolveConflicts(destPath, names)
+      choice = await resolveConflicts('remote', destPath, names)
     } catch (err: unknown) {
       patchTransfer(id, { status: 'error', error: err instanceof Error ? err.message : String(err) })
       return
@@ -613,7 +644,8 @@ export default function FilePane({ server, localPath }: Props) {
     const names = drag.targets.map(t => baseName(t.path))
     let choice: ConflictChoice
     try {
-      choice = await resolveConflicts(destPath, names)
+      // A download always lands on this machine, whichever pane runs it
+      choice = await resolveConflicts('local', destPath, names)
     } catch (err: unknown) {
       patchTransfer(id, { status: 'error', error: err instanceof Error ? err.message : String(err) })
       return
@@ -643,7 +675,7 @@ export default function FilePane({ server, localPath }: Props) {
 
     let choice: ConflictChoice
     try {
-      choice = await resolveConflicts(destPath, sources.map(baseName))
+      choice = await resolveConflicts('local', destPath, sources.map(baseName))
     } catch (e: unknown) { showError(e); return }
     if (choice === 'cancel') return
 
@@ -678,6 +710,7 @@ export default function FilePane({ server, localPath }: Props) {
     // upload leaves behind every one it meets inside a tree
     const refused = dropped.filter(f => NEVER_TRANSFERRED_DIRS.has(f.filename))
     const candidates = dropped.filter(f => !NEVER_TRANSFERRED_DIRS.has(f.filename))
+    setError(refused.length > 0 ? neverTransferredNote(refused.map(f => f.filename)) : '')
     if (candidates.length === 0) return
 
     const existing = await Promise.all(candidates.map(f => backend.exists(f.remotePath)))
