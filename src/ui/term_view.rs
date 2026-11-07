@@ -364,7 +364,16 @@ impl TerminalView {
                         }
                         continue;
                     }
-                    if key == Key::V && (modifiers.mac_cmd || (modifiers.ctrl && modifiers.shift)) {
+                    // Ctrl+Shift+V is not a paste command to egui (only Ctrl+V is, and it arrives as
+                    // Event::Paste), so it comes as a plain key press and the clipboard is read here.
+                    if key == Key::V && modifiers.ctrl && modifiers.shift {
+                        if let Some(text) = clipboard_text() {
+                            term.lock().unwrap().scroll_display(Scroll::Bottom);
+                            session.input(paste_bytes(&text, mode.contains(TermMode::BRACKETED_PASTE)));
+                        }
+                        continue;
+                    }
+                    if key == Key::V && modifiers.mac_cmd {
                         continue; // arrives as Event::Paste
                     }
                     if let Some(bytes) = key_bytes(key, modifiers, mode.contains(TermMode::APP_CURSOR)) {
@@ -401,12 +410,7 @@ impl TerminalView {
                 // which is what makes it drop a multi-line block onto the prompt as one
                 // block to run with Enter. Sent raw, every line runs the moment it arrives.
                 Event::Paste(text) if focused => {
-                    let body = text.replace("\r\n", "\r").replace('\n', "\r");
-                    let bytes = if mode.contains(TermMode::BRACKETED_PASTE) {
-                        format!("\x1b[200~{body}\x1b[201~").into_bytes()
-                    } else {
-                        body.into_bytes()
-                    };
+                    let bytes = paste_bytes(&text, mode.contains(TermMode::BRACKETED_PASTE));
                     term.lock().unwrap().scroll_display(Scroll::Bottom);
                     session.input(bytes);
                 }
@@ -847,5 +851,27 @@ mod tests {
         assert_eq!(mouse_report(sgr, 0, 4, 2, false, none()), Some(b"\x1b[<0;5;3m".to_vec()));
         assert_eq!(mouse_report(TermMode::NONE, 0, 0, 0, true, none()), Some(vec![0x1b, b'[', b'M', 32, 33, 33]));
         assert_eq!(mouse_report(TermMode::NONE, 0, 300, 0, true, none()), None);
+    }
+}
+
+/// What a paste sends: line breaks become CR, and when the remote shell asked for bracketed
+/// paste the block is wrapped so it lands on the prompt instead of running line by line.
+pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let body = text.replace("\r\n", "\r").replace('\n', "\r");
+    if bracketed { format!("\x1b[200~{body}\x1b[201~").into_bytes() } else { body.into_bytes() }
+}
+
+fn clipboard_text() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok().filter(|t| !t.is_empty())
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    #[test]
+    fn paste_is_normalised_and_wrapped_on_request() {
+        assert_eq!(paste_bytes("a\nb\r\nc", false), b"a\rb\rc");
+        assert_eq!(paste_bytes("ls\npwd", true), b"\x1b[200~ls\rpwd\x1b[201~");
     }
 }
