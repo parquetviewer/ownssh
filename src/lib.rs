@@ -7,6 +7,7 @@ pub mod crypto;
 pub mod durable;
 pub mod events;
 pub mod file_watcher;
+pub mod instance;
 pub mod known_hosts;
 pub mod local_fs;
 pub mod pairing;

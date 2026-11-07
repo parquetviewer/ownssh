@@ -1,10 +1,6 @@
-# Dependencies
-node_modules/
-
 # Build output
-dist/
+target/
 release/
-*.tsbuildinfo
 
 # Local tooling / editors
 .claude/
@@ -16,7 +12,6 @@ release/
 .env
 .env.*
 *.log
-npm-debug.log*
 
 # OS junk
 .DS_Store

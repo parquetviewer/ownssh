@@ -18,11 +18,26 @@ fn main() -> eframe::Result {
     let data_dir = std::env::var_os("OWNSSH_DATA_DIR").map(std::path::PathBuf::from).unwrap_or_else(default_data_dir);
     let profile = data_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
 
+    // A second launch must not open a second copy on the same vault
+    let _instance = match ownssh::instance::acquire(&data_dir) {
+        ownssh::instance::Acquired::AlreadyRunning => {
+            rfd::MessageDialog::new()
+                .set_title("OwnSSH")
+                .set_description("OwnSSH is already running.")
+                .set_level(rfd::MessageLevel::Info)
+                .show();
+            return Ok(());
+        }
+        ownssh::instance::Acquired::Yes(lock) => Some(lock),
+        ownssh::instance::Acquired::Unavailable => None,
+    };
+
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("OwnSSH")
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([900.0, 600.0])
+            .with_icon(window_icon())
             .with_drag_and_drop(true),
         ..Default::default()
     };
@@ -47,4 +62,12 @@ fn main() -> eframe::Result {
 
     drop(runtime);
     Ok(())
+}
+
+fn window_icon() -> eframe::egui::IconData {
+    let decoded = image::load_from_memory(include_bytes!("../assets/icon.png")).map(|i| i.to_rgba8());
+    match decoded {
+        Ok(rgba) => eframe::egui::IconData { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() },
+        Err(_) => eframe::egui::IconData::default(),
+    }
 }

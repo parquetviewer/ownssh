@@ -11,9 +11,9 @@ that syncs between your machines through a server you already own. No subscripti
 
 [![License](https://img.shields.io/badge/License-MIT-9ece6a?style=flat-square)](LICENSE)
 ![Platform](https://img.shields.io/badge/Windows%20%C2%B7%20macOS-16171f?style=flat-square)
-![Electron](https://img.shields.io/badge/Electron-28-7aa2f7?style=flat-square&logo=electron&logoColor=white)
-![React](https://img.shields.io/badge/React-19-7dcfff?style=flat-square&logo=react&logoColor=white)
-![TypeScript](https://img.shields.io/badge/TypeScript-6-bb9af7?style=flat-square&logo=typescript&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-2024-ff9e64?style=flat-square&logo=rust&logoColor=white)
+![egui](https://img.shields.io/badge/egui-0.37-7aa2f7?style=flat-square)
+![Tokio](https://img.shields.io/badge/Tokio-1-7dcfff?style=flat-square)
 
 **English** · [Deutsch](README.de.md) · [Русский](README.ru.md)
 
@@ -47,13 +47,13 @@ drop things into.
 
 ### Terminal
 
-- A real SSH shell per tab — [xterm.js](https://xtermjs.org) on top of [ssh2](https://github.com/mscdex/ssh2), running in the main process.
+- A real SSH shell per tab — [russh](https://github.com/Eugeny/russh) for the connection and [alacritty_terminal](https://github.com/alacritty/alacritty) as the terminal emulator.
 - **The pty gets the right size from the first byte.** The size is measured before connecting and after
   the fonts finish loading, so full-screen programs — `htop`, `btop`, `vim`, `tmux` — open correctly
   instead of squeezing themselves into a default 80×24.
 - `Ctrl`+`Shift`+`C` / `Ctrl`+`Shift`+`V` copy and paste; plain `Ctrl`+`C` still sends `SIGINT` to the
-  remote process. Pasted blocks are fed through xterm, so a multi-line paste lands on the prompt
-  instead of scattering.
+  remote process. Pasted blocks are wrapped in bracketed paste when the remote shell asked for it, so a
+  multi-line paste lands on the prompt instead of scattering.
 - Per-server start directory, applied to both the shell and the SFTP pane.
 
 ### SFTP
@@ -90,18 +90,9 @@ Either way it starts at the drop, with progress and a conflict prompt. Let go so
 byte has moved. Dropping entries back into the folder they came from, or a folder inside its own tree,
 is refused rather than left to overwrite itself.
 
-Dropping onto the desktop or a file manager cannot be lazy in quite the same way: the OS only accepts
-files that already exist on disk, and it never tells an application where a drop landed. So OwnSSH
-asks the question from the other side — *which folder is the window you let go over showing?* — and
-downloads into that folder directly. One gesture, and the transfer row names the destination.
-
-Only when the target cannot be identified — a browser, an editor, anything that is not a folder
-window — does it fall back to preparing the copies in the background, so a second drag can carry them
-out. A drag you let go of *inside* OwnSSH fetches nothing at all.
-
-> Resolving the folder is Windows-only for now, and it resolves the window's **current** folder:
-> dropping onto a subfolder's icon inside it puts the files in the folder you were looking at, not
-> inside that subfolder. The destination is always named in the transfer row.
+Dragging **out of the window** onto the desktop or Explorer is not supported (the GUI toolkit cannot start
+an OS drag): use the download button. Dragging between panes, and dropping files from the OS **into**
+a pane, both work.
 
 ### Local folders
 
@@ -109,9 +100,8 @@ out. A drag you let go of *inside* OwnSSH fetches nothing at all.
   tab's context menu for one split off to the right, next to the server you are working on.
 - The same list, sorting, multi-select, rename, delete, and new-folder as the remote side; on Windows
   there is a drive picker beside the path box.
-- Drag files **out** of it to the desktop or Explorer — they are already on disk, so it is instant.
+- Drag files between a local pane and any other pane — dropping on a folder row puts them inside it.
 - Drop files **in** from the OS to copy them there.
-- And it is the drop target that makes the lazy drag above work.
 
 ### When something is already there
 
@@ -141,7 +131,7 @@ Every transfer that could overwrite asks once, for the whole set, before anythin
   server; a *changed* key opens a red one showing both. No window or no answer within two minutes
   means refuse — never trust silently. Parallel connections to the same host coalesce into one prompt.
 - **Secrets live in an encrypted vault.** AES-256-GCM with per-purpose HKDF subkeys, under a root key
-  wrapped by the OS keystore (DPAPI on Windows, Keychain on macOS).
+  kept in the OS credential store (Windows Credential Manager, macOS Keychain).
 - **Nothing unreadable is destroyed.** If the vault or the root key fails to open, it is renamed to
   `*.unreadable-<timestamp>` and the app starts empty — recoverable by re-pairing from your other
   device, rather than quietly overwritten.
@@ -169,65 +159,73 @@ Every transfer that could overwrite asks once, for the whole set, before anythin
 
 ### Download a build
 
-Grab the latest Windows build from the [**Releases**](https://github.com/numberqq/ownssh/releases) page:
-
-| File | What it is |
-|---|---|
-| `OwnSSH <version>.exe` | Portable — run it, no installer |
-| `OwnSSH-<version>-win.zip` | The same app as a zip |
+Grab the latest build from the [**Releases**](https://github.com/numberqq/ownssh/releases) page. It is a
+single executable — run it, no installer, no runtime to install.
 
 > Windows SmartScreen will warn about an unsigned app. There is no code-signing certificate behind
 > this project — build it from source if you would rather not take that on trust.
 
 ### Build from source
 
-Requires **Node.js 20+** and npm.
+Requires a stable **Rust** toolchain ([rustup.rs](https://rustup.rs)) — on Windows that means the MSVC
+target with the Visual Studio Build Tools.
 
 ```bash
 git clone https://github.com/numberqq/ownssh.git
 ```
 
 ```bash
-cd ownssh && npm install
+cd ownssh && cargo build --release
 ```
 
-```bash
-npm run dist
-```
+The binary is `target/release/ownssh` (`ownssh.exe` on Windows). There is nothing else to bundle.
 
-The packaged app lands in `release/`. On Windows you can also just run **`build.bat`** — it installs
-dependencies if needed, builds, packages, and works without administrator rights. On macOS,
-**`./build.sh`** does the same; `./build.sh --install` also swaps the fresh build into
-`/Applications`, so a Dock icon pointing there launches the new version.
+### Coming from the Electron version
 
-<details>
-<summary>If packaging fails on Windows while unpacking <code>winCodeSign</code></summary>
+The vault format, the pairing code and the sync files are unchanged, so both versions can share one
+sync folder. To move over: in the old app open **Sync → Reveal pairing code**; in the new one open
+**Sync (the ⇅ button) → Use the key of another device**, paste it and press **Adopt**, pick the same
+sync server and folder, and press **Sync now**. The server list arrives through the shared folder.
+The new app keeps its data in `%APPDATA%\OwnSSH` and its root key in the Windows Credential Manager
+(Keychain on macOS) — it never touches the old app's files.
 
-electron-builder downloads a signing-tools archive that contains macOS symlinks, and Windows refuses
-to create those without elevation. `build.bat` detects this, extracts the package by hand into the
-cache electron-builder expects, and retries — everything Windows actually needs extracts fine.
+---
 
-</details>
+## Settings
+
+The gear button, top left of the sidebar:
+
+- **Connection proxy (SOCKS5).** Every SSH connection goes out through a local SOCKS5 proxy when one
+  is listening — `127.0.0.1:2081` by default — and directly otherwise. Whether it is listening is
+  decided per connection by simply trying the port, so starting or stopping the proxy takes effect on
+  the next connect. Only a closed port means "no proxy": once something accepted the connection, a
+  failure is reported as is rather than quietly retried directly. Connections to this machine never use
+  it. The address and port can be changed, or the proxy switched off.
 
 ---
 
 ## Development
 
 ```bash
-npm run dev        # Vite (port 5173) + tsc for the main process + Electron, in parallel
+cargo run                      # debug build, opens the window
 ```
 
 ```bash
-npm run typecheck  # both programs: renderer (tsconfig.json) and main (tsconfig.main.json)
+cargo test                     # unit tests, end-to-end tests, headless window tests
 ```
 
 ```bash
-npm run build      # typecheck → renderer bundle → main process
+cargo test -- --ignored        # also the test that needs a real proxy on 127.0.0.1:2081
 ```
 
-Vite does not type-check on its own, so **keep both tsconfigs green** — `npm run typecheck` is the only
-automated gate this project has. There are no tests, no linter, and no CI; that is a deliberate choice
-for a project this size, not an oversight waiting to be reported.
+The tests do not need a network. `tests/e2e.rs` runs the real client against an **in-process SSH + SFTP
+server** serving a temporary directory — authentication, the host key prompt, listing, transfers,
+server-to-server copy and two-device sync. `tests/ui_drag.rs` drives the real window through egui frames
+with synthetic pointer input. The crypto, pairing and sync code is checked against vectors produced by
+the original Node implementation, so the two stay byte-compatible.
+
+Developer aids: `OWNSSH_DATA_DIR` points the app at another data directory, `OWNSSH_DEMO=1` fills the
+window with sample content, `OWNSSH_SCREENSHOT=file.png` saves one frame and exits.
 
 ---
 
@@ -237,9 +235,10 @@ for a project this size, not an oversight waiting to be reported.
 |---|---|
 | `Ctrl`/`Cmd` + `Shift` + `E` | Open the companion tab (terminal ↔ SFTP) in a split to the right |
 | `Ctrl` + `Shift` + `C` | Copy the terminal selection |
-| `Ctrl` + `Shift` + `V` | Paste into the terminal |
+| `Ctrl` + `Shift` + `V` · `Ctrl` + `V` | Paste into the terminal |
 | `Ctrl` + `C` | Passed through to the remote process as `SIGINT` |
 | Click · `Ctrl`/`Cmd` + click · `Shift` + click | Select one · add to selection · select a range (file panes) |
+| `Delete` · `F2` · `Ctrl` + `A` · `Backspace` | Delete · rename · select all · parent folder (file panes) |
 
 `Ctrl`+`Shift`+`*` was chosen on purpose: a terminal cannot express it separately from `Ctrl`+`*`, so
 intercepting it takes nothing away from the remote shell.
@@ -248,9 +247,9 @@ intercepting it takes nothing away from the remote shell.
 
 ## How it is put together
 
-Three processes, as in any Electron app: the renderer draws, `window.api` (a `contextBridge` preload)
-is the only bridge, and the main process does all networking and file system work.
-`contextIsolation` is on and `nodeIntegration` is off.
+One native process. The UI is [egui](https://github.com/emilk/egui) drawing on the main thread; all
+networking and file work runs on a [tokio](https://tokio.rs) runtime, and the two talk through channels
+and a wake-up callback — the UI never blocks on a connection.
 
 Two kinds of connection: a **terminal** gets its own dedicated SSH connection for as long as its tab is
 open, while **SFTP** shares a pool keyed by `(host, port, user, credential hash)` that closes after 30
@@ -261,40 +260,39 @@ seconds idle and retries an operation once on a fresh connection if the old one 
 
 ```
 src/
-  main/                    Node process — full OS and network access
-    index.ts               window, every ipcMain handler, recursive folder upload
-    ssh-config.ts          the ONLY place an ssh2 ConnectConfig is built
-    known-hosts.ts         TOFU host key checks, known_hosts.json, renderer prompt
-    ssh-pool.ts            pooled SFTP connections (withSftp)
-    ssh-manager.ts         terminal shell sessions + SFTP operations over the pool
-    file-watcher.ts        open a remote file → watch it → push it back
-    sftp-transfer.ts       recursive transfers: walk the tree, then move it
-    unique-name.ts         the "keep both" naming rule, shared by both sides
-    drag-stage.ts          copies staged for a drag that leaves the window
-    drop-target.ts         which folder a drop outside the window landed on
-    local-fs.ts            the local half of a file pane
-    vault-crypto.ts        the encrypted container format (pure node, no electron)
-    vault.ts               root key, device identity, migration, adopting a foreign key
-    pairing.ts             the pairing-code format (pure node)
-    sync-model.ts          records, LWW merge, tombstones (pure node)
-    sync.ts                the file exchange loop over SFTP
-    store.ts               server CRUD on top of the vault
-    preload.ts             contextBridge → window.api
-  renderer/                React — no Node access
-    App.tsx                server list, pane store, host key prompt queue
-    store/usePaneStore.ts  the pane and tab tree (a plain hook, no state library)
-    tab-surfaces.ts        persistent DOM containers that outlive tree rebuilds
-    fs-backend.ts          one file pane over two filesystems — remote and local
-    drag-session.ts        the drag in flight, which dataTransfer cannot carry
-    components/            PaneLayout, TabBar, Terminal, FilePane, Sidebar,
-                           ServerForm, ServerIcon, HostKeyPrompt, SyncSettings
-    styles.css             design tokens + component classes
-  shared/types.ts          ServerConfig, SftpEntry, HostKeyRequest, SyncStatus, …
+  main.rs                  window, runtime, single-instance lock
+  lib.rs                   everything that is not pixels
+  core.rs                  one handle: vault, host keys, SFTP pool, file watcher, sync schedule
+  ssh.rs                   the ONLY place an SSH connection is built (proxy, host key, auth)
+  proxy.rs                 SOCKS5 route + proxy settings
+  known_hosts.rs           TOFU host key checks, known_hosts.json, the prompt round trip
+  sftp.rs                  pooled SFTP connections + single operations
+  transfer.rs              recursive transfers: walk the tree, then move it; conflict naming
+  local_fs.rs              the local half of a file pane
+  file_watcher.rs          open a remote file → watch it → push it back
+  terminal.rs              SSH pty session feeding an alacritty_terminal emulator
+  stream_filter.rs         keeps the emulator from wiping the screen on DECCOLM / DECSTR
+  crypto.rs                the encrypted container format (AES-256-GCM, HKDF)
+  vault.rs                 root key, device identity, backup, adopting a foreign key
+  pairing.rs               the pairing-code format
+  sync_model.rs            records, LWW merge, tombstones (pure)
+  sync.rs                  the file exchange loop over SFTP
+  unique_name.rs           the "keep both" naming rule, shared by both sides
+  ui/
+    app.rs                 window: sidebar, split tree, tab bar, modals
+    layout.rs              the pane and tab tree (pure, unit-tested)
+    term_view.rs           terminal drawing, keyboard and mouse → bytes
+    box_draw.rs            box-drawing and block characters, drawn natively
+    file_pane.rs           one file pane over two filesystems — remote and local
+    sidebar.rs             server list / tiles, search
+    dialogs.rs             server form, sync, settings, host key prompt
+    theme.rs               palette, fonts, drawn icons
+tests/
+  e2e.rs                   real client against an in-process SSH + SFTP server
+  ui_drag.rs               the real window driven by synthetic pointer input
 assets/
-  icon.png                 1024×1024 — electron-builder derives .ico and .icns
-  file-icon.png            the drag image when dragging a file out to the OS
-scripts/
-  make-app-icon.js         redraws assets/icon.png
+  icon.png                 window icon
+  banner.svg               README banner
 ```
 
 </details>
@@ -302,19 +300,14 @@ scripts/
 <details>
 <summary><b>Conventions, if you are sending a patch</b></summary>
 
-- No semicolons, single quotes, two-space indent. Comments in English, sections as `// ---- Section ----`.
-- Components are `export default function Name()`, with arrow helpers beside them in the same file.
-- **Anything repeated becomes a class in `styles.css`.** Inline `style={{}}` is for dynamic values only.
-  New colours, radii and shadows go through the existing tokens — never a raw hex in a component.
-- Monospace (`--font-mono`) for anything technical: hosts, paths, fingerprints, sizes, timestamps.
-- State is React hooks. No Redux, no zustand, no immer.
-- **A new SFTP operation uses `withSftp()`** from `ssh-pool.ts`, never its own `new Client()`.
-- **A connection is only ever built in `ssh-config.ts`.** Never write a second `ConnectConfig`.
-- Every `window.api.on*` returns an unsubscribe function, and the effect cleanup must call it.
-  Never use `removeAllListeners` — every pane shares those channels.
-- Adding a method to `window.api` means editing **three** files: `preload.ts`, `global.d.ts`, and the
-  `ipcMain` handler in `index.ts`. The types do not flow automatically.
-- Secrets only ever go through `store.ts` → `vault.ts`. Anything written around the vault will not sync.
+- `cargo fmt`-style Rust, comments in English, and a comment says *why*, not what.
+- **A connection is only ever built in `ssh.rs`.** Never open a second kind of session somewhere else.
+- **A new SFTP operation goes through `SftpPool::with_sftp`**, never its own connection.
+- Anything that is not pixels lives in the library and gets a unit test; the UI stays thin.
+- **Do not call `Response::dnd_release_payload` directly** — use `ui::take_drop`. egui removes the
+  payload before checking its type, so a lookup for the wrong type destroys somebody else's drag.
+- Button icons are drawn (`theme::paint_icon`), not typed: no font is guaranteed to have the glyph.
+- Secrets only ever go through `vault.rs`. Anything written around the vault will not sync.
 
 </details>
 
@@ -327,12 +320,12 @@ scripts/
 | Someone watching the network between you and the sync host | **Protected** — SSH with a verified host key, over an end-to-end encrypted container |
 | A hostile or compromised sync host | **Cannot read** it (AEAD), **cannot forge** it (no key), **can delete** it — availability, so keep a backup. Replaying an old copy is refused by the `seq` counter |
 | A leaked pairing string | **Full compromise** of both the vault and the host it names. Rotate the root key and change every SSH password |
-| A stolen, powered-off laptop | **Protected** — the root key is sealed by DPAPI / Keychain and bound to your OS account |
+| A stolen, powered-off laptop | **Protected** — the root key sits in the OS credential store, bound to your OS account |
 | Malware running as you on an unlocked machine | **Not protected, and cannot be.** Anything with your privileges can call the same APIs. Stated plainly rather than papered over |
 | Metadata on the sync host — device count, file sizes, write frequency | **Visible.** Accepted as a trade-off |
 
-**Deliberately not built:** a sync service with accounts, any home-grown cryptography (only AES-256-GCM,
-HKDF and scrypt from `node:crypto`), syncing of terminal history or logs, and multi-user sharing — the
+**Deliberately not built:** a sync service with accounts, any home-grown cryptography (only AES-256-GCM and
+HKDF-SHA256 from the RustCrypto crates), syncing of terminal history or logs, and multi-user sharing — the
 scheme is symmetric and meant for the devices of one owner.
 
 ---
@@ -340,15 +333,14 @@ scheme is symmetric and meant for the devices of one owner.
 ## Status and roadmap
 
 Working today: terminals, SFTP, the pane layout, host key verification, the encrypted vault, device
-pairing, and the sync engine. Built and used daily on **Windows**; the macOS target is configured in
-`electron-builder` but has **not been verified** on real hardware.
+pairing, the sync engine and the SOCKS5 proxy setting. Built and used on **Windows**; macOS compiles
+the same code but has **not been verified** on real hardware.
 
-- [ ] **Upgrade Electron.** 28 no longer receives security updates. The upgrade also removes `File.path`
-      from drop handlers, which needs `webUtils.getPathForFile` instead.
-- [ ] A verified macOS build, with a stable self-signed identity so `safeStorage` keeps its Keychain entry.
-- [ ] Sync UX: a status indicator, a device list with last-seen times, and a log of recent sync operations.
+- [ ] A verified macOS build.
+- [ ] Dragging files out of the window to Explorer (needs a native drag-source integration).
+- [ ] Sync UX: a status indicator, a device list with last-seen times, and a log of recent operations.
 - [ ] Encrypted vault export and import as a single file — insurance against losing both machines.
-- [ ] A management screen for trusted host keys. The IPC channels exist; the screen does not.
+- [ ] A management screen for trusted host keys.
 - [ ] Persist the pane layout between launches. Right now it is memory-only and starts fresh.
 
 ---
@@ -363,8 +355,8 @@ anything large. Read the conventions above first; they are the whole style guide
 
 ## Acknowledgements
 
-Built on [ssh2](https://github.com/mscdex/ssh2), [xterm.js](https://xtermjs.org),
-[Electron](https://www.electronjs.org), [React](https://react.dev) and [Vite](https://vite.dev).
+Built on [russh](https://github.com/Eugeny/russh), [egui](https://github.com/emilk/egui),
+[alacritty_terminal](https://github.com/alacritty/alacritty) and [tokio](https://tokio.rs).
 The palette is [Tokyo Night](https://github.com/enkia/tokyo-night-vscode-theme).
 
 ## License
