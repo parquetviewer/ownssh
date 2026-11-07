@@ -16,6 +16,9 @@ interface WatchedFile {
 
 const UPLOAD_ATTEMPTS = 3
 const watched = new Map<string, WatchedFile>()
+// Opens still downloading, so that a double click does not fetch the same file
+// twice into the same local path.
+const opening = new Map<string, Promise<{ localPath: string }>>()
 
 export function getTempDir(): string {
   const dir = path.join(os.tmpdir(), 'ownssh')
@@ -23,7 +26,23 @@ export function getTempDir(): string {
   return dir
 }
 
-export async function openRemoteFile(
+export function openRemoteFile(
+  server: ServerConfig,
+  remotePath: string,
+  win: BrowserWindow,
+  onProgress?: (transferred: number, total: number) => void
+): Promise<{ localPath: string }> {
+  const key = `${server.id}|${remotePath}`
+  const running = opening.get(key)
+  if (running) return running
+
+  const promise = downloadAndWatch(server, remotePath, win, onProgress)
+    .finally(() => opening.delete(key))
+  opening.set(key, promise)
+  return promise
+}
+
+async function downloadAndWatch(
   server: ServerConfig,
   remotePath: string,
   win: BrowserWindow,
@@ -35,11 +54,13 @@ export async function openRemoteFile(
   fs.mkdirSync(dir, { recursive: true })
   const localPath = path.join(dir, filename)
 
+  // Before the download, not after: a watcher left over from the last open
+  // would take our own write for an edit and offer to upload it back.
+  stopWatching(localPath)
+
   await sftpDownload(server, remotePath, localPath, onProgress)
 
   const lastMtime = fs.statSync(localPath).mtimeMs
-
-  stopWatching(localPath)
 
   const watcher = fs.watch(localPath, { persistent: false }, () => {
     const entry = watched.get(localPath)
