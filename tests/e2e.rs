@@ -549,3 +549,84 @@ async fn drag_drop_style_local_copy_helpers_agree_with_disk() {
     let dir = to_display_path(d.path());
     assert_eq!(local_fs::conflicts(&dir, &["x.txt".into(), "y.txt".into()]), ["x.txt"]);
 }
+
+/// Cuts the pooled connection once a transfer is a third of the way through, and
+/// records how far progress fell back afterwards and whether it said it reconnected.
+struct Cutter {
+    pool: Arc<SftpPool>,
+    cut_at: u64,
+    cut: Arc<Mutex<Option<u64>>>,
+    lowest_after: Arc<Mutex<u64>>,
+    reconnecting: Arc<Mutex<bool>>,
+}
+
+impl Cutter {
+    fn new(pool: &Arc<SftpPool>, total: u64) -> Cutter {
+        Cutter {
+            pool: pool.clone(),
+            cut_at: total / 3,
+            cut: Default::default(),
+            lowest_after: Arc::new(Mutex::new(u64::MAX)),
+            reconnecting: Default::default(),
+        }
+    }
+
+    fn progress(&self) -> ProgressFn {
+        let (pool, cut_at, cut, lowest, reconnecting) =
+            (self.pool.clone(), self.cut_at, self.cut.clone(), self.lowest_after.clone(), self.reconnecting.clone());
+        Arc::new(move |p| {
+            if p.current_file.contains("reconnecting") {
+                *reconnecting.lock().unwrap() = true;
+                return;
+            }
+            let mut c = cut.lock().unwrap();
+            match *c {
+                None if p.transferred >= cut_at => {
+                    *c = Some(p.transferred);
+                    let pool = pool.clone();
+                    tokio::spawn(async move { pool.close_all().await });
+                }
+                Some(_) => {
+                    let mut l = lowest.lock().unwrap();
+                    *l = (*l).min(p.transferred);
+                }
+                None => {}
+            }
+        })
+    }
+
+    fn check(&self) {
+        let cut = self.cut.lock().unwrap().expect("the connection was never cut");
+        assert!(*self.reconnecting.lock().unwrap(), "the row never said it was reconnecting");
+        let lowest = *self.lowest_after.lock().unwrap();
+        // It may redo what was in flight when the link went, never start over
+        assert!(lowest + 16 * 1024 * 1024 >= cut, "started over: cut at {cut}, then fell back to {lowest}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_connection_resumes_instead_of_starting_over() {
+    let root = tempfile::tempdir().unwrap();
+    let port = start_server(root.path()).await;
+    let c = client(true);
+    let a = server_cfg(port, PASSWORD);
+    let data: Vec<u8> = (0..40_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+
+    // Download
+    std::fs::write(root.path().join("archive.bin"), &data).unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let dest = to_display_path(&local.path().join("archive.bin"));
+    let cutter = Cutter::new(&c.pool, data.len() as u64);
+    transfer::download_single(&c.pool, &a, "/archive.bin", &dest, cutter.progress()).await.unwrap();
+    cutter.check();
+    assert!(std::fs::read(local.path().join("archive.bin")).unwrap() == data, "downloaded bytes differ");
+    assert!(!local.path().join("archive.bin.ownssh-part").exists(), "the part file was left behind");
+
+    // Upload
+    let src = local.path().join("up.bin");
+    std::fs::write(&src, &data).unwrap();
+    let cutter = Cutter::new(&c.pool, data.len() as u64);
+    transfer::upload_paths(&c.pool, &a, &[to_display_path(&src)], &["up.bin".to_string()], "/", cutter.progress()).await.unwrap();
+    cutter.check();
+    assert!(std::fs::read(root.path().join("up.bin")).unwrap() == data, "uploaded bytes differ");
+}

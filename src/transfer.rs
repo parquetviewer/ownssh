@@ -7,8 +7,8 @@
 
 use crate::local_fs::{self, ProgressFn};
 use crate::sftp::{
-    SftpPool, copy_between, download_file, ensure_remote_dir, join_remote, remote_base, remote_dirname,
-    upload_file,
+    Resume, SftpPool, copy_between, download_file, ensure_remote_dir, join_remote, part_path, remote_base,
+    remote_dirname, upload_file,
 };
 use crate::types::{ConflictPolicy, Progress, ServerConfig, TransferResult, TransferTarget, is_never_transferred};
 use crate::unique_name::next_free_name;
@@ -16,6 +16,7 @@ use anyhow::Result;
 use russh_sftp::client::SftpSession;
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -150,37 +151,73 @@ pub async fn run_download(
         tokio::fs::create_dir_all(local_fs::native(dir)).await?;
     }
 
-    let plan = plan.clone();
+    let plan = Arc::new(plan.clone());
     let relative_to = relative_to.trim_end_matches('/').to_string();
     let progress = on_progress.clone();
-    pool.with_sftp(server, move |sftp| {
-        let plan = plan.clone();
-        let relative_to = relative_to.clone();
-        let progress = progress.clone();
-        async move {
-            let mut done = 0u64;
-            for file in &plan.files {
-                let label = file.to.strip_prefix(&format!("{relative_to}/")).unwrap_or(&file.to).to_string();
-                let mut moved = 0u64;
-                let progress_ref = &progress;
-                let plan_bytes = plan.bytes;
-                let label_ref = &label;
-                let base = done;
-                download_file(&sftp, &file.from, Path::new(&file.to), &mut |n| {
-                    moved += n;
-                    report(progress_ref, plan_bytes, base + moved, label_ref);
-                })
-                .await?;
-                // Counted from the plan rather than from what arrived: a file that grew
-                // since the walk would otherwise push the running total past the bar.
-                done += file.size;
-                report(&progress, plan.bytes, done, &label);
+    let cursor = Cursor::default();
+    let result = pool
+        .with_sftp_resilient(server, cursor.on_retry(&progress, plan.bytes), |sftp| {
+            let (plan, relative_to, progress, cursor) = (plan.clone(), relative_to.clone(), progress.clone(), cursor.clone());
+            async move {
+                // After a reconnect this carries on with the file it was in the middle of
+                while let Some((index, base)) = cursor.next(plan.files.len()) {
+                    let file = &plan.files[index];
+                    let label = file.to.strip_prefix(&format!("{relative_to}/")).unwrap_or(&file.to).to_string();
+                    let mut moved = 0u64;
+                    let (pr, pb, lb) = (&progress, plan.bytes, &label);
+                    download_file(&sftp, &file.from, Path::new(&file.to), &cursor.resume, &mut |n| {
+                        moved += n;
+                        report(pr, pb, base + moved, lb);
+                    })
+                    .await?;
+                    // Counted from the plan rather than from what arrived: a file that grew
+                    // since the walk would otherwise push the running total past the bar.
+                    cursor.finished(file.size);
+                    report(&progress, plan.bytes, base + file.size, &label);
+                }
+                report(&progress, plan.bytes, plan.bytes, "");
+                Ok(())
             }
-            report(&progress, plan.bytes, plan.bytes, "");
-            Ok(())
+        })
+        .await;
+    if result.is_err() {
+        // Given up on: nothing half-written stays behind
+        if let Some((index, _)) = cursor.next(plan.files.len()) {
+            let _ = tokio::fs::remove_file(part_path(Path::new(&plan.files[index].to))).await;
         }
-    })
-    .await
+    }
+    result
+}
+
+/// Where a transfer is, kept across the reconnects of one run: the file it is at,
+/// the bytes of the files before it, and how far into this one it got.
+#[derive(Clone, Default)]
+struct Cursor {
+    at: Arc<Mutex<(usize, u64)>>,
+    resume: Resume,
+}
+
+impl Cursor {
+    /// The file to do now and the bytes done before it, or None when all are done.
+    fn next(&self, files: usize) -> Option<(usize, u64)> {
+        let (index, base) = *self.at.lock().unwrap();
+        (index < files).then_some((index, base))
+    }
+
+    fn finished(&self, size: u64) {
+        let mut at = self.at.lock().unwrap();
+        *at = (at.0 + 1, at.1 + size);
+        self.resume.set(0);
+    }
+
+    /// Tells the progress row that the link dropped and a reconnect is coming.
+    fn on_retry(&self, progress: &ProgressFn, total: u64) -> impl Fn(usize, usize) + Send + Sync + 'static {
+        let (cursor, progress) = (self.clone(), progress.clone());
+        move |n, of| {
+            let done = cursor.at.lock().unwrap().1 + cursor.resume.at();
+            report(&progress, total, done, &format!("Connection lost — reconnecting ({n}/{of})…"));
+        }
+    }
 }
 
 /// Copies between two servers by relaying through this machine.
@@ -197,16 +234,16 @@ pub async fn run_remote_copy(
     relative_to: &str,
     on_progress: ProgressFn,
 ) -> Result<()> {
-    let plan = plan.clone();
+    let plan = Arc::new(plan.clone());
     let relative_to = relative_to.trim_end_matches('/').to_string();
     let source = source.clone();
     let progress = on_progress.clone();
+    let cursor = Cursor::default();
 
-    pool.with_sftp(target, |dst| {
-        let plan = plan.clone();
-        let relative_to = relative_to.clone();
-        let source = source.clone();
-        let progress = progress.clone();
+    // Either end can drop; whichever does, the copy reconnects and carries on
+    pool.with_sftp_resilient(target, cursor.on_retry(&progress, plan.bytes), |dst| {
+        let (plan, relative_to, source, progress, cursor) =
+            (plan.clone(), relative_to.clone(), source.clone(), progress.clone(), cursor.clone());
         let pool_ref = pool;
         async move {
             for dir in &plan.dirs {
@@ -214,13 +251,11 @@ pub async fn run_remote_copy(
             }
             pool_ref
                 .with_sftp(&source, |src| {
-                    let plan = plan.clone();
-                    let relative_to = relative_to.clone();
-                    let progress = progress.clone();
-                    let dst = dst.clone();
+                    let (plan, relative_to, progress, cursor, dst) =
+                        (plan.clone(), relative_to.clone(), progress.clone(), cursor.clone(), dst.clone());
                     async move {
-                        let mut done = 0u64;
-                        for file in &plan.files {
+                        while let Some((index, base)) = cursor.next(plan.files.len()) {
+                            let file = &plan.files[index];
                             ensure_remote_dir(&dst, &remote_dirname(&file.to)).await?;
                             let label = file
                                 .to
@@ -228,14 +263,14 @@ pub async fn run_remote_copy(
                                 .map(str::to_string)
                                 .unwrap_or_else(|| remote_base(&file.to));
                             let mut sent = 0u64;
-                            let (pr, pb, lb, base) = (&progress, plan.bytes, &label, done);
-                            copy_between(&src, &dst, &file.from, &file.to, &mut |n| {
+                            let (pr, pb, lb) = (&progress, plan.bytes, &label);
+                            copy_between(&src, &dst, &file.from, &file.to, &cursor.resume, &mut |n| {
                                 sent += n;
                                 report(pr, pb, base + sent, lb);
                             })
                             .await?;
-                            done += file.size;
-                            report(&progress, plan.bytes, done, &label);
+                            cursor.finished(file.size);
+                            report(&progress, plan.bytes, base + file.size, &label);
                         }
                         report(&progress, plan.bytes, plan.bytes, "");
                         Ok(())
@@ -293,27 +328,29 @@ pub async fn upload_paths(
         plan_upload(&local_fs::native(src), &join_remote(remote_dir, name), &mut files, &mut dirs)?;
     }
     let total: u64 = files.iter().map(|f| f.size).sum();
-    let files = std::sync::Arc::new(files);
-    let dirs = std::sync::Arc::new(dirs);
+    let files = Arc::new(files);
+    let dirs = Arc::new(dirs);
     let remote_dir = remote_dir.trim_end_matches('/').to_string();
+    let cursor = Cursor::default();
 
-    pool.with_sftp(server, move |sftp| {
-        let (files, dirs, progress, remote_dir) = (files.clone(), dirs.clone(), on_progress.clone(), remote_dir.clone());
+    pool.with_sftp_resilient(server, cursor.on_retry(&on_progress, total), move |sftp| {
+        let (files, dirs, progress, remote_dir, cursor) =
+            (files.clone(), dirs.clone(), on_progress.clone(), remote_dir.clone(), cursor.clone());
         async move {
             for dir in dirs.iter() {
                 ensure_remote_dir(&sftp, dir).await?;
             }
-            let mut done = 0u64;
-            for file in files.iter() {
+            while let Some((index, base)) = cursor.next(files.len()) {
+                let file = &files[index];
                 let label = file.to.strip_prefix(&format!("{remote_dir}/")).unwrap_or(&file.to).to_string();
                 let mut sent = 0u64;
-                let (pr, lb, base) = (&progress, &label, done);
-                upload_file(&sftp, &file.from, &file.to, &mut |n| {
+                let (pr, lb) = (&progress, &label);
+                upload_file(&sftp, &file.from, &file.to, &cursor.resume, &mut |n| {
                     sent += n;
                     report(pr, total, base + sent, lb);
                 })
                 .await?;
-                done += file.size;
+                cursor.finished(file.size);
             }
             report(&progress, total, total, "");
             Ok(())

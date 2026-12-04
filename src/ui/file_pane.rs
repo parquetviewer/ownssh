@@ -3,6 +3,7 @@
 //! server and a folder on this machine.
 
 use super::theme::*;
+use super::transfers::{Direction, Hub, Status};
 use crate::core::Core;
 use crate::file_watcher::upload_file_atomic;
 use crate::local_fs::{self, ProgressFn};
@@ -156,33 +157,6 @@ enum SortCol {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Direction {
-    Up,
-    Down,
-    Across,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Status {
-    Running,
-    Done,
-    Skipped,
-    Error,
-}
-
-struct Transfer {
-    id: u64,
-    direction: Direction,
-    label: String,
-    detail: Option<String>,
-    progress: Progress,
-    status: Status,
-    error: Option<String>,
-    updated: Instant,
-    finished: Option<Instant>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Choice {
     Policy(ConflictPolicy),
     Cancel,
@@ -207,15 +181,14 @@ enum Msg {
     Listed { epoch: u64, path: String, result: Result<Vec<FileEntry>, String> },
     Home(String),
     OpDone { refresh: Option<String>, error: Option<String> },
-    Progress(u64, Progress),
-    TransferDone(u64, Result<TransferResult, String>),
+    /// The row itself was already settled in the hub; this is for the folder view.
+    TransferDone { ok: bool, direction: Direction },
     Clashes(u64, Vec<String>),
     Roots(Vec<String>),
     PickedSave { remote: String, local: String },
     PickedDir(Vec<TransferTarget>, String),
     PickedUploads(Vec<String>),
     NoticeUploaded(PathBuf, Result<(), String>),
-    Opened(u64, Result<(), String>),
 }
 
 pub struct FilePane {
@@ -242,12 +215,15 @@ pub struct FilePane {
     pending_delete: Option<Vec<String>>,
     deleting: bool,
 
-    transfers: Vec<Transfer>,
+    /// Transfer rows live in the window-wide hub, so they outlive this pane being hidden or closed.
+    hub: Hub,
     conflicts: VecDeque<ConflictPrompt>,
     checks: HashMap<u64, Box<dyn FnOnce(&mut FilePane, Vec<String>)>>,
     notices: Vec<Notice>,
     roots: Vec<String>,
     next_token: u64,
+    /// A drag from another pane is over one of this pane's folder rows.
+    drop_row_hovered: bool,
     /// Where the list was last drawn — the app asks which pane an OS drop landed on.
     pub last_rect: Rect,
 }
@@ -275,12 +251,13 @@ impl FilePane {
             rename: None,
             pending_delete: None,
             deleting: false,
-            transfers: vec![],
+            hub: Hub::of(ctx),
             conflicts: VecDeque::new(),
             checks: HashMap::new(),
             notices: vec![],
             roots: vec![],
             next_token: 1,
+            drop_row_hovered: false,
             last_rect: Rect::NOTHING,
         };
         pane.start();
@@ -383,14 +360,14 @@ impl FilePane {
                         self.refresh_if_still_here(&dir);
                     }
                 }
-                Msg::Progress(id, p) => {
-                    if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
-                        t.progress = p;
-                        t.status = Status::Running;
-                        t.updated = Instant::now();
+                Msg::TransferDone { ok, direction } => {
+                    // Whatever arrived or left may have changed what this folder holds
+                    if ok && direction != Direction::Down {
+                        if let Some(c) = self.current.clone() {
+                            self.load_dir(c);
+                        }
                     }
                 }
-                Msg::TransferDone(id, result) => self.finish_transfer(id, result),
                 Msg::Clashes(token, names) => {
                     if let Some(then) = self.checks.remove(&token) {
                         then(self, names);
@@ -409,45 +386,22 @@ impl FilePane {
                         Err(e) => self.error = format!("Could not upload the changes — {e}"),
                     }
                 }
-                Msg::Opened(id, result) => self.finish_transfer(
-                    id,
-                    result.map(|()| TransferResult { saved: 1, skipped: 0 }),
-                ),
             }
         }
         // Finished rows leave a few seconds after they stop moving
-        let now = Instant::now();
-        self.transfers.retain(|t| match (t.status, t.finished) {
-            (Status::Running | Status::Error, _) => true,
-            (_, Some(at)) => now.duration_since(at) < Duration::from_secs(4),
-            _ => true,
-        });
-        if self.transfers.iter().any(|t| t.finished.is_some()) {
-            self.ctx.request_repaint_after(Duration::from_secs(1));
+        if self.hub.prune() {
+            self.ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
 
     // ---- Transfers ----
 
-    fn begin_transfer(&mut self, direction: Direction, label: String, detail: Option<String>) -> u64 {
-        let id = self.next_token;
-        self.next_token += 1;
-        self.transfers.push(Transfer {
-            id,
-            direction,
-            label,
-            detail,
-            progress: Progress::default(),
-            status: Status::Running,
-            error: None,
-            updated: Instant::now(),
-            finished: None,
-        });
-        id
+    fn begin_transfer(&mut self, server: Option<ServerConfig>, direction: Direction, label: String, detail: Option<String>) -> u64 {
+        self.hub.begin(self.uid, server, direction, label, detail)
     }
 
     fn progress_fn(&self, id: u64) -> ProgressFn {
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let (hub, ctx) = (self.hub.clone(), self.ctx.clone());
         let last = std::sync::Mutex::new((Instant::now() - Duration::from_secs(1), 255u8, String::new()));
         Arc::new(move |p: Progress| {
             // Throttled: a tree can hold thousands of small files that each want to
@@ -459,51 +413,28 @@ impl FilePane {
                 return;
             }
             *l = (Instant::now(), pct, p.current_file.clone());
-            let _ = tx.send(Msg::Progress(id, p));
+            hub.progress(id, p);
             ctx.request_repaint();
         })
     }
 
-    fn finish_transfer(&mut self, id: u64, result: Result<TransferResult, String>) {
-        let ok = result.is_ok();
-        let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) else { return };
-        let direction = t.direction;
-        match result {
-            Ok(r) => {
-                // Nothing saved and nothing skipped means the dialog was dismissed
-                if r.saved == 0 && r.skipped == 0 {
-                    self.transfers.retain(|t| t.id != id);
-                    return;
-                }
-                t.progress.transferred = t.progress.total;
-                t.progress.current_file.clear();
-                t.status = if r.saved == 0 { Status::Skipped } else { Status::Done };
-                t.detail = (r.skipped > 0).then(|| format!("{} skipped", r.skipped));
-                t.finished = Some(Instant::now());
-            }
-            Err(e) => {
-                t.status = Status::Error;
-                t.error = Some(e);
-            }
-        }
-        // Whatever arrived or left may have changed what this folder holds
-        if ok && direction != Direction::Down {
-            if let Some(c) = self.current.clone() {
-                self.load_dir(c);
-            }
-        }
-        self.ctx.request_repaint();
-    }
-
-    /// Runs a transfer future with progress reporting and a row on screen.
-    fn run_transfer<F, Fut>(&mut self, direction: Direction, label: String, detail: Option<String>, make: F) -> u64
+    /// Runs a transfer future with progress reporting and a row on screen. The row
+    /// is settled from the task itself, so it ends right even if this pane is
+    /// hidden or closed by then.
+    fn run_transfer<F, Fut>(&mut self, server: Option<ServerConfig>, direction: Direction, label: String, detail: Option<String>, make: F) -> u64
     where
         F: FnOnce(ProgressFn) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<TransferResult>> + Send + 'static,
     {
-        let id = self.begin_transfer(direction, label, detail);
+        let id = self.begin_transfer(server, direction, label, detail);
         let fut = make(self.progress_fn(id));
-        self.spawn(async move { Msg::TransferDone(id, fut.await.map_err(|e| error_text(&e))) });
+        let hub = self.hub.clone();
+        self.spawn(async move {
+            let result = fut.await.map_err(|e| error_text(&e));
+            let ok = result.is_ok();
+            hub.finish(id, result);
+            Msg::TransferDone { ok, direction }
+        });
         id
     }
 
@@ -622,7 +553,7 @@ impl FilePane {
     fn download_single(&mut self, remote: String, local: String) {
         let Some(server) = self.server().cloned() else { return };
         let (core, label) = (self.core.clone(), base_name(&remote));
-        self.run_transfer(Direction::Down, label, None, move |progress| async move {
+        self.run_transfer(Some(server.clone()), Direction::Down, label, None, move |progress| async move {
             transfer::download_single(&core.pool, &server, &remote, &local, progress).await
         });
     }
@@ -641,7 +572,7 @@ impl FilePane {
         let label = if targets.len() == 1 { base_name(&targets[0].path) } else { format!("{} items", targets.len()) };
         let detail = Some(format!("→ {}", base_name(&dir)));
         let core = self.core.clone();
-        self.run_transfer(Direction::Down, label, detail, move |progress| async move {
+        self.run_transfer(Some(server.clone()), Direction::Down, label, detail, move |progress| async move {
             transfer::download_to(&core.pool, &server, &targets, &dir, policy, progress).await
         });
     }
@@ -671,7 +602,7 @@ impl FilePane {
         let core = self.core.clone();
         let label = if paths.len() == 1 { names[0].clone() } else { format!("{} items", paths.len()) };
         let detail = Some("Uploading…".to_string());
-        self.run_transfer(Direction::Up, label, detail, move |progress| async move {
+        self.run_transfer(Some(server.clone()), Direction::Up, label, detail, move |progress| async move {
             let (mut kept, mut kept_names, mut skipped) = (vec![], vec![], 0);
             // One listing decides every name, so two arrivals wanting "(2)" see each other
             let mut taken: std::collections::HashSet<String> =
@@ -716,7 +647,7 @@ impl FilePane {
                 let dest = self.fs.backend.clone();
                 self.resolve_conflicts(&dest, dir.clone(), names, true, move |pane, policy| {
                     let label = if paths.len() == 1 { base_name(&paths[0]) } else { format!("{} items", paths.len()) };
-                    pane.run_transfer(Direction::Across, label, Some("Copying…".into()), move |progress| async move {
+                    pane.run_transfer(None, Direction::Across, label, Some("Copying…".into()), move |progress| async move {
                         transfer::copy_into_local(&dir, &paths, policy, progress).await
                     });
                 });
@@ -770,7 +701,7 @@ impl FilePane {
                     let core = pane.core.clone();
                     let label = if targets.len() == 1 { base_name(&targets[0].path) } else { format!("{} items", targets.len()) };
                     let detail = Some(format!("→ {}", target_server.name));
-                    pane.run_transfer(Direction::Across, label, detail, move |progress| async move {
+                    pane.run_transfer(Some(target_server.clone()), Direction::Across, label, detail, move |progress| async move {
                         transfer::copy_remote(&core.pool, &source, &targets, &target_server, &dest_dir, policy, progress).await
                     });
                 });
@@ -787,7 +718,7 @@ impl FilePane {
                 let paths: Vec<String> = targets.iter().map(|t| t.path.clone()).collect();
                 self.resolve_conflicts(&dest, dest_dir.clone(), names, true, move |pane, policy| {
                     let label = if paths.len() == 1 { base_name(&paths[0]) } else { format!("{} items", paths.len()) };
-                    pane.run_transfer(Direction::Across, label, Some("Copying…".into()), move |progress| async move {
+                    pane.run_transfer(None, Direction::Across, label, Some("Copying…".into()), move |progress| async move {
                         transfer::copy_into_local(&dest_dir, &paths, policy, progress).await
                     });
                 });
@@ -797,7 +728,8 @@ impl FilePane {
 
     // ---- File operations ----
 
-    fn open_entry(&mut self, entry: &FileEntry) {
+    /// Opens a file in its default program, or — `choose` — in one the user picks.
+    fn open_entry(&mut self, entry: &FileEntry, choose: bool) {
         let Some(cur) = self.current.clone() else { return };
         let full = self.fs.join(&cur, &entry.name);
         if entry.is_dir {
@@ -805,6 +737,12 @@ impl FilePane {
             return;
         }
         match self.fs.backend.clone() {
+            Backend::Local { .. } if choose => {
+                self.spawn(async move {
+                    let r = local_fs::open_with_chooser(&local_fs::native(&full)).await;
+                    Msg::OpDone { refresh: None, error: r.err().map(|e| error_text(&e)) }
+                });
+            }
             Backend::Local { .. } => {
                 if let Err(e) = local_fs::open_with_os(&full) {
                     self.error = error_text(&e);
@@ -812,17 +750,24 @@ impl FilePane {
             }
             Backend::Remote(server) => {
                 // Opening a remote file is a download first, so it gets a row like one
-                let id = self.begin_transfer(Direction::Down, entry.name.clone(), Some("Opening…".into()));
+                let id = self.begin_transfer(Some(server.clone()), Direction::Down, entry.name.clone(), Some("Opening…".into()));
                 let progress = self.progress_fn(id);
-                let core = self.core.clone();
+                let (core, hub) = (self.core.clone(), self.hub.clone());
                 self.spawn(async move {
                     let result: anyhow::Result<()> = async {
+                        // Still watched for saves either way, whichever program edits it
                         let local = core.watcher.open_remote_file(&core.pool, &server, &full, Some(progress)).await?;
-                        open::that(&local)?;
+                        if choose {
+                            local_fs::open_with_chooser(&local).await?;
+                        } else {
+                            open::that(&local)?;
+                        }
                         Ok(())
                     }
                     .await;
-                    Msg::Opened(id, result.map_err(|e| error_text(&e)))
+                    let ok = result.is_ok();
+                    hub.finish(id, result.map(|()| TransferResult { saved: 1, skipped: 0 }).map_err(|e| error_text(&e)));
+                    Msg::TransferDone { ok, direction: Direction::Down }
                 });
             }
         }
@@ -952,7 +897,8 @@ impl FilePane {
         }
 
         // The transfer list sits under the table and takes what it needs
-        let transfers_height = if self.transfers.is_empty() { 0.0 } else { (self.transfers.len().min(4) as f32) * 46.0 + 6.0 };
+        let rows = self.hub.rows(Some(self.uid));
+        let transfers_height = if rows.is_empty() { 0.0 } else { (rows.len().min(4) as f32) * 46.0 + 6.0 };
         let list_rect = Rect::from_min_max(
             ui.cursor().min,
             Pos2::new(rect.right(), (rect.bottom() - transfers_height).max(ui.cursor().min.y + 60.0)),
@@ -961,10 +907,72 @@ impl FilePane {
         self.table(&mut child, list_rect);
         ui.advance_cursor_after_rect(list_rect);
 
-        if !self.transfers.is_empty() {
-            self.transfers_view(ui);
+        if !rows.is_empty() {
+            self.transfers_view(ui, &rows);
         }
+        self.drop_overlay(ui, rect);
         self.dialogs(ui.ctx());
+    }
+
+    /// Files dragged over the pane dim it and say what letting go will do.
+    fn drop_overlay(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let ctx = ui.ctx().clone();
+        let pointer = super::pointer_pos(&ctx);
+        let over = pointer.is_some_and(|p| rect.contains(p) && ui.clip_rect().contains(p));
+        let os = super::os_files_hovering(&ctx);
+        // A drag from another pane counts too, unless it is aimed at a folder row
+        let pane_drag = DragAndDrop::payload::<PaneDrag>(&ctx).filter(|d| d.origin != self.uid);
+        let on_folder_row = pane_drag.is_some() && self.drop_row_hovered;
+        let active = over && self.current.is_some() && (os || (pane_drag.is_some() && !on_folder_row));
+        if os {
+            // Nothing arrives from the OS while it drags, so frames have to be asked for
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
+        let t = ctx.animate_bool_with_time(egui::Id::new(("drop-overlay", self.uid)), active, 0.16);
+        if t <= 0.0 {
+            return;
+        }
+
+        let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+        painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha((150.0 * t) as u8));
+        let frame = rect.shrink(12.0);
+        let accent = with_alpha(ACCENT, (230.0 * t) as u8);
+        painter.rect_filled(frame, CornerRadius::ZERO, with_alpha(ACCENT, (18.0 * t) as u8));
+        dashed_rect(&painter, frame, Stroke::new(2.0, accent));
+
+        let c = frame.center() + Vec2::new(0.0, (1.0 - t) * 10.0);
+        let badge = Rect::from_center_size(c - Vec2::new(0.0, 34.0), Vec2::splat(56.0));
+        painter.circle_filled(badge.center(), 28.0, with_alpha(ACCENT, (40.0 * t) as u8));
+        painter.circle_stroke(badge.center(), 28.0, Stroke::new(1.5, accent));
+        let (icon, title) = match (&pane_drag, self.server()) {
+            (Some(d), None) if d.server.is_some() => (Icon::Download, "Drop to download"),
+            (_, Some(_)) => (Icon::Upload, "Drop files to upload"),
+            _ => (Icon::Copy, "Drop files to copy here"),
+        };
+        paint_icon(&painter, badge.shrink(15.0), icon, with_alpha(ACCENT_HI, (255.0 * t) as u8));
+        painter.text(
+            c + Vec2::new(0.0, 14.0),
+            Align2::CENTER_CENTER,
+            title,
+            FontId::proportional(17.0),
+            with_alpha(TEXT, (255.0 * t) as u8),
+        );
+        let place = match self.server() {
+            Some(s) => format!("{}  ·  {}", s.name, self.current.as_deref().unwrap_or("")),
+            None => self.current.clone().unwrap_or_default(),
+        };
+        painter.text(
+            c + Vec2::new(0.0, 38.0),
+            Align2::CENTER_CENTER,
+            place,
+            FontId::monospace(12.0),
+            with_alpha(TEXT_MID, (255.0 * t) as u8),
+        );
+    }
+
+    /// A drag from another pane, let go over this pane's tab rather than its body.
+    pub fn drop_pane_drag(&mut self, drag: &PaneDrag) {
+        self.accept_drag(drag, None);
     }
 
     fn notice_bar(&mut self, ui: &mut egui::Ui) {
@@ -1107,11 +1115,13 @@ impl FilePane {
         let body = Rect::from_min_max(ui.cursor().min, rect.max);
         let body_resp = ui.interact(body, ui.scope_id().with(("body", self.uid)), Sense::click());
         let mut open_entry: Option<FileEntry> = None;
+        let mut open_with: Option<FileEntry> = None;
         let mut drop_target: Option<(Option<String>, PaneDrag)> = None;
         let mut start_rename: Option<String> = None;
         let mut want_delete = false;
         let mut commit_rename: Option<(String, String)> = None;
         let mut cancel_rename = false;
+        self.drop_row_hovered = false;
 
         if sorted.is_empty() && !self.loading && self.current.is_some() {
             ui.add_space(24.0);
@@ -1129,6 +1139,7 @@ impl FilePane {
                 let selected = self.selected.contains(&entry.name);
                 let hover_drop = entry.is_dir
                     && resp.dnd_hover_payload::<PaneDrag>().is_some_and(|d| d.origin != self.uid || self.current.as_deref() != Some(&d.origin_dir));
+                self.drop_row_hovered |= hover_drop;
                 if selected {
                     ui.painter().rect_filled(r, CornerRadius::ZERO, with_alpha(ACCENT, 46));
                 } else if hover_drop {
@@ -1210,6 +1221,10 @@ impl FilePane {
                         open_entry = Some(entry.clone());
                         ui.close();
                     }
+                    if !entry.is_dir && ui.button("Open with…").clicked() {
+                        open_with = Some(entry.clone());
+                        ui.close();
+                    }
                     if !self.is_local() {
                         if ui.button("Download…").clicked() {
                             self.download_selected();
@@ -1234,10 +1249,6 @@ impl FilePane {
             if drop_target.is_none() {
                 drop_target = Some((None, (*drag).clone()));
             }
-        }
-        let dragging_here = DragAndDrop::payload::<PaneDrag>(ui.ctx()).is_some_and(|d| d.origin != self.uid);
-        if dragging_here && body_resp.contains_pointer() {
-            ui.painter().rect_stroke(body.shrink(2.0), CornerRadius::same(6), Stroke::new(2.0, GREEN), StrokeKind::Inside);
         }
 
         body_resp.context_menu(|ui| {
@@ -1302,17 +1313,20 @@ impl FilePane {
             self.pending_delete = Some(self.selected.iter().cloned().collect());
         }
         if let Some(entry) = open_entry {
-            self.open_entry(&entry);
+            self.open_entry(&entry, false);
+        }
+        if let Some(entry) = open_with {
+            self.open_entry(&entry, true);
         }
         if let Some((into, drag)) = drop_target {
             self.accept_drag(&drag, into);
         }
     }
 
-    fn transfers_view(&mut self, ui: &mut egui::Ui) {
+    fn transfers_view(&mut self, ui: &mut egui::Ui, rows: &[super::transfers::Transfer]) {
         let mut hide = vec![];
         ui.separator();
-        for t in &self.transfers {
+        for t in rows {
             let stalled = t.status == Status::Running && t.updated.elapsed() > STALL;
             egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 3)).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -1360,7 +1374,9 @@ impl FilePane {
                 }
             });
         }
-        self.transfers.retain(|t| !hide.contains(&t.id));
+        for id in hide {
+            self.hub.dismiss(id);
+        }
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -1456,6 +1472,15 @@ impl FilePane {
                 painter.galley(r.min + Vec2::new(8.0, 4.0), galley, TEXT);
             }
         }
+    }
+}
+
+/// A dashed outline, the usual "drop here" frame.
+fn dashed_rect(painter: &egui::Painter, r: Rect, stroke: Stroke) {
+    let (dash, gap) = (9.0, 6.0);
+    let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+    for w in corners.windows(2) {
+        painter.extend(egui::Shape::dashed_line(&[w[0], w[1]], stroke, dash, gap));
     }
 }
 

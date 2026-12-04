@@ -3,7 +3,7 @@
 
 use crate::events::{Notifier, UiEvent};
 use crate::local_fs::{ProgressFn, to_display_path};
-use crate::sftp::{SftpPool, download_file, remote_base, replace_file, upload_file};
+use crate::sftp::{Resume, SftpPool, download_file, part_path, remote_base, replace_file, upload_file};
 use crate::types::{Progress, ServerConfig};
 use anyhow::{Result, anyhow};
 use std::collections::HashMap;
@@ -73,21 +73,37 @@ impl FileWatcher {
         self.stop_watching(&local);
 
         let (from, to) = (remote_path.to_string(), local.clone());
-        pool.with_sftp(server, |sftp| {
-            let (from, to, progress) = (from.clone(), to.clone(), on_progress.clone());
-            async move {
-                let total = sftp.metadata(from.clone()).await.map(|m| m.len()).unwrap_or(0);
-                let mut done = 0u64;
-                download_file(&sftp, &from, &to, &mut |n| {
-                    done += n;
-                    if let Some(p) = &progress {
-                        p(Progress { transferred: done, total: total.max(done), current_file: String::new() });
-                    }
-                })
-                .await
+        // Shared by the attempts, so a reconnect carries on from where the last one got to
+        let resume = Resume::default();
+        let on_retry = {
+            let (progress, resume) = (on_progress.clone(), resume.clone());
+            move |n: usize, of: usize| {
+                if let Some(p) = &progress {
+                    let done = resume.at();
+                    p(Progress { transferred: done, total: done.max(1), current_file: format!("Connection lost — reconnecting ({n}/{of})…") });
+                }
             }
-        })
-        .await?;
+        };
+        let result = pool
+            .with_sftp_resilient(server, on_retry, |sftp| {
+                let (from, to, progress, resume) = (from.clone(), to.clone(), on_progress.clone(), resume.clone());
+                async move {
+                    let total = sftp.metadata(from.clone()).await.map(|m| m.len()).unwrap_or(0);
+                    let mut done = 0u64;
+                    download_file(&sftp, &from, &to, &resume, &mut |n| {
+                        done += n;
+                        if let Some(p) = &progress {
+                            p(Progress { transferred: done, total: total.max(done), current_file: String::new() });
+                        }
+                    })
+                    .await
+                }
+            })
+            .await;
+        if result.is_err() {
+            let _ = std::fs::remove_file(part_path(&local));
+        }
+        result?;
 
         self.watch(&local, remote_path, server);
         Ok(local)
@@ -144,13 +160,15 @@ impl FileWatcher {
 pub async fn upload_file_atomic(pool: &SftpPool, server: &ServerConfig, local: &Path, remote: &str) -> Result<()> {
     let tmp_remote = format!("{remote}.ownssh-tmp");
     let mut last_error = None;
+    // Kept across attempts: a retry goes on from what the server already confirmed
+    let resume = Resume::default();
 
     for attempt in 1..=UPLOAD_ATTEMPTS {
         let result = pool
             .with_sftp(server, |sftp| {
-                let (local, tmp_remote, remote) = (local.to_path_buf(), tmp_remote.clone(), remote.to_string());
+                let (local, tmp_remote, remote, resume) = (local.to_path_buf(), tmp_remote.clone(), remote.to_string(), resume.clone());
                 async move {
-                    upload_file(&sftp, &local, &tmp_remote, &mut |_| {}).await?;
+                    upload_file(&sftp, &local, &tmp_remote, &resume, &mut |_| {}).await?;
                     replace_file(&sftp, &tmp_remote, &remote).await
                 }
             })

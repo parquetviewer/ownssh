@@ -14,10 +14,11 @@ use russh_sftp::protocol::OpenFlags;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::io::SeekFrom;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 pub type Sftp = Arc<SftpSession>;
 
@@ -96,6 +97,20 @@ fn looks_like_dropped_connection(err: &anyhow::Error) -> bool {
         .any(|p| msg.contains(p))
 }
 
+/// A failure that waiting and trying again could fix — the link, not the login.
+fn looks_transient(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_lowercase();
+    if ["auth", "password", "passphrase", "host key", "permission denied"].iter().any(|p| msg.contains(p)) {
+        return false;
+    }
+    looks_like_dropped_connection(err)
+        || ["refused", "unreachable", "network", "connect", "resolve", "no route", "aborted"].iter().any(|p| msg.contains(p))
+}
+
+/// How long a transfer waits before each reconnect after the link drops, in
+/// seconds — about two minutes in all before it gives up.
+const RECONNECT_WAITS: [u64; 10] = [1, 2, 3, 5, 8, 10, 15, 20, 25, 30];
+
 impl SftpPool {
     pub fn new(hosts: Arc<KnownHosts>) -> Arc<SftpPool> {
         let pool = Arc::new(SftpPool { hosts, slots: Mutex::new(HashMap::new()) });
@@ -166,7 +181,45 @@ impl SftpPool {
                 *guard = None;
             }
         }
-        entry.conn.close().await;
+        // One slow answer is not a dead link: while someone else is still using the
+        // connection (a big transfer, typically), it is only taken out of the pool and
+        // goes away with its last user, instead of being cut from under them.
+        if entry.dead() || entry.refs.load(Ordering::SeqCst) <= 1 {
+            entry.conn.close().await;
+        }
+    }
+
+    /// Like `with_sftp`, for transfers: when the link drops it waits, reconnects
+    /// and runs `f` again — several times, with growing pauses — telling
+    /// `on_retry(attempt, of)` before each wait. `f` is expected to pick up where
+    /// the last run stopped rather than start over (see `Resume`).
+    pub async fn with_sftp_resilient<T, F, Fut, R>(&self, server: &ServerConfig, on_retry: R, f: F) -> Result<T>
+    where
+        F: Fn(Sftp) -> Fut,
+        Fut: Future<Output = Result<T>>,
+        R: Fn(usize, usize),
+    {
+        let mut attempt = 0;
+        loop {
+            let err = match self.acquire(server).await {
+                Ok(lease) => match f(lease.entry.sftp.clone()).await {
+                    Ok(v) => return Ok(v),
+                    Err(err) if lease.entry.dead() || looks_like_dropped_connection(&err) => {
+                        self.evict(server, &lease.entry).await;
+                        err
+                    }
+                    Err(err) => return Err(err),
+                },
+                Err(err) if looks_transient(&err) => err,
+                Err(err) => return Err(err),
+            };
+            if attempt >= RECONNECT_WAITS.len() {
+                return Err(err.context("the connection kept dropping"));
+            }
+            on_retry(attempt + 1, RECONNECT_WAITS.len());
+            tokio::time::sleep(Duration::from_secs(RECONNECT_WAITS[attempt])).await;
+            attempt += 1;
+        }
     }
 
     /// Runs `f` with a pooled SFTP handle. A pooled connection that the server has
@@ -410,18 +463,73 @@ pub async fn write_bytes(sftp: &SftpSession, path: &str, data: &[u8]) -> Result<
 
 // ---- Byte movers ----
 
+// Every mover can pick a file up where an earlier attempt left it. `resume.at` is
+// how far that attempt got for certain (0 starts afresh), and the mover keeps it
+// current as it goes, so whoever retries after a dropped connection knows where
+// to start. Progress counts the resumed part once, up front.
+
+/// How far one file of a transfer is known to have arrived. Shared between the
+/// attempts of that transfer; reset to 0 when it moves on to the next file.
+#[derive(Clone, Default)]
+pub struct Resume(Arc<AtomicU64>);
+
+impl Resume {
+    pub fn at(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+    pub fn set(&self, n: u64) {
+        self.0.store(n, Ordering::SeqCst)
+    }
+}
+
+/// Writes to a server are pipelined, so after a drop the file there can have holes
+/// below its size. Every this many bytes the writes in flight are waited for, and
+/// only offsets the server confirmed count as arrived.
+const WRITE_CHECKPOINT: u64 = 8 * 1024 * 1024;
+
+/// What a download is called until it is complete, so a half-arrived file never
+/// sits under the real name.
+pub fn part_path(to: &std::path::Path) -> std::path::PathBuf {
+    let mut s = to.as_os_str().to_owned();
+    s.push(".ownssh-part");
+    s.into()
+}
+
 pub async fn download_file(
     sftp: &SftpSession,
     from: &str,
     to: &std::path::Path,
+    resume: &Resume,
     on_bytes: &mut (dyn FnMut(u64) + Send),
 ) -> Result<()> {
     let mut remote = sftp.open(from.to_string()).await.with_context(|| format!("cannot open {from}"))?;
     if let Some(parent) = to.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let mut local = tokio::fs::File::create(to).await.with_context(|| format!("cannot write {}", to.display()))?;
+    let part = part_path(to);
+    // Only what is really on disk counts, and never past the end of the source
+    let on_disk = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
+    let size = remote.metadata().await.ok().and_then(|m| m.size).unwrap_or(u64::MAX);
+    let mut offset = resume.at().min(on_disk);
+    if offset > size {
+        offset = 0;
+    }
+    let mut local = tokio::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(offset == 0)
+        .open(&part)
+        .await
+        .with_context(|| format!("cannot write {}", part.display()))?;
+    if offset > 0 {
+        local.set_len(offset).await?;
+        local.seek(SeekFrom::Start(offset)).await?;
+        remote.seek(SeekFrom::Start(offset)).await?;
+        on_bytes(offset);
+    }
+    resume.set(offset);
 
+    let mut at = offset;
     let result: Result<()> = async {
         let mut buf = vec![0u8; CHUNK];
         loop {
@@ -430,47 +538,51 @@ pub async fn download_file(
                 break;
             }
             local.write_all(&buf[..n]).await?;
+            at += n as u64;
+            resume.set(at);
             on_bytes(n as u64);
         }
-        local.flush().await?;
         Ok(())
     }
     .await;
 
+    // Closed for real either way: a retry reopens it, and the rename needs it shut
+    let flushed = local.flush().await;
+    drop(local.into_std().await);
     let _ = remote.shutdown().await;
-    if result.is_err() {
-        drop(local);
-        let _ = tokio::fs::remove_file(to).await;
-    }
-    result
+    result?;
+    flushed?;
+    tokio::fs::rename(&part, to).await.with_context(|| format!("cannot write {}", to.display()))?;
+    Ok(())
 }
 
 pub async fn upload_file(
     sftp: &SftpSession,
     from: &std::path::Path,
     to: &str,
+    resume: &Resume,
     on_bytes: &mut (dyn FnMut(u64) + Send),
 ) -> Result<()> {
     let mut local = tokio::fs::File::open(from).await.with_context(|| format!("cannot read {}", from.display()))?;
-    let mut remote = sftp
-        .open_with_flags(to.to_string(), OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE)
-        .await
-        .with_context(|| format!("cannot create {to}"))?;
-
-    let result: Result<()> = async {
-        let mut buf = vec![0u8; CHUNK];
-        loop {
-            let n = local.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            remote.write_all(&buf[..n]).await?;
-            on_bytes(n as u64);
+    let len = local.metadata().await?.len();
+    let mut offset = resume.at();
+    if offset > 0 {
+        // What the server holds has to reach at least as far as what it confirmed
+        let there = sftp.metadata(to.to_string()).await.map(|m| m.len()).unwrap_or(0);
+        if there < offset || offset > len {
+            offset = 0;
         }
-        Ok(())
     }
-    .await;
+    let flags = if offset > 0 { OpenFlags::WRITE } else { OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE };
+    let mut remote = sftp.open_with_flags(to.to_string(), flags).await.with_context(|| format!("cannot create {to}"))?;
+    if offset > 0 {
+        local.seek(SeekFrom::Start(offset)).await?;
+        remote.seek(SeekFrom::Start(offset)).await?;
+        on_bytes(offset);
+    }
+    resume.set(offset);
 
+    let result = pump_to_remote(&mut local, &mut remote, offset, resume, on_bytes).await;
     // `shutdown` rather than drop: the bytes are only on the far side once the
     // handle is closed, and a failure to close is a failure to transfer.
     let closed = remote.shutdown().await;
@@ -486,32 +598,62 @@ pub async fn copy_between(
     target: &SftpSession,
     from: &str,
     to: &str,
+    resume: &Resume,
     on_bytes: &mut (dyn FnMut(u64) + Send),
 ) -> Result<()> {
     let mut read = source.open(from.to_string()).await.with_context(|| format!("cannot open {from}"))?;
-    let mut write = target
-        .open_with_flags(to.to_string(), OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE)
-        .await
-        .with_context(|| format!("cannot create {to}"))?;
-
-    let result: Result<()> = async {
-        let mut buf = vec![0u8; CHUNK];
-        loop {
-            let n = read.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            write.write_all(&buf[..n]).await?;
-            on_bytes(n as u64);
+    let len = read.metadata().await.ok().and_then(|m| m.size).unwrap_or(u64::MAX);
+    let mut offset = resume.at();
+    if offset > 0 {
+        let there = target.metadata(to.to_string()).await.map(|m| m.len()).unwrap_or(0);
+        if there < offset || offset > len {
+            offset = 0;
         }
-        Ok(())
     }
-    .await;
+    let flags = if offset > 0 { OpenFlags::WRITE } else { OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE };
+    let mut write = target.open_with_flags(to.to_string(), flags).await.with_context(|| format!("cannot create {to}"))?;
+    if offset > 0 {
+        read.seek(SeekFrom::Start(offset)).await?;
+        write.seek(SeekFrom::Start(offset)).await?;
+        on_bytes(offset);
+    }
+    resume.set(offset);
 
+    let result = pump_to_remote(&mut read, &mut write, offset, resume, on_bytes).await;
     let _ = read.shutdown().await;
     let closed = write.shutdown().await;
     result?;
     closed?;
+    Ok(())
+}
+
+/// Moves bytes into a file on a server, marking a checkpoint whenever the server
+/// has confirmed everything up to it.
+async fn pump_to_remote(
+    from: &mut (impl tokio::io::AsyncRead + Unpin),
+    to: &mut russh_sftp::client::fs::File,
+    start: u64,
+    resume: &Resume,
+    on_bytes: &mut (dyn FnMut(u64) + Send),
+) -> Result<()> {
+    let mut buf = vec![0u8; CHUNK];
+    let (mut at, mut checkpoint) = (start, start);
+    loop {
+        let n = from.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        to.write_all(&buf[..n]).await?;
+        at += n as u64;
+        on_bytes(n as u64);
+        if at - checkpoint >= WRITE_CHECKPOINT {
+            to.flush().await?;
+            checkpoint = at;
+            resume.set(at);
+        }
+    }
+    to.flush().await?;
+    resume.set(at);
     Ok(())
 }
 

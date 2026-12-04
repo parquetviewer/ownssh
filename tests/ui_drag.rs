@@ -201,3 +201,62 @@ fn clicking_the_card_opens_a_terminal_even_over_the_address_text() {
     assert_eq!(tabs.len(), 1, "click on the address line did not connect");
     assert_eq!(tabs[0].kind, TabKind::Terminal);
 }
+
+// ---- Files dragged in from the OS, transfers in the background ----
+
+impl Harness {
+    /// A frame while the OS drags files over the window, the pointer at `(x, y)`.
+    fn hover_files(&mut self, x: f32, y: f32) {
+        self.time += 0.05;
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+            time: Some(self.time),
+            events: vec![Event::PointerMoved(Pos2::new(x, y))],
+            hovered_files: vec![egui::HoveredFile { path: Some("C:/tmp/a.txt".into()), ..Default::default() }],
+            ..Default::default()
+        };
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.0);
+        let app = &mut self.app;
+        let mut out = self.ctx.run_ui(input, |ui| app.draw(ui));
+        out.textures_delta.clear();
+    }
+}
+
+#[test]
+fn files_held_over_a_background_file_tab_open_it() {
+    let mut h = Harness::new();
+    let (p1, _p2, t1, t2) = two_panes(&mut h);
+    let active = |h: &Harness| h.app.layout().leaf(p1).unwrap().active;
+    assert_eq!(active(&h), Some(t2));
+    // Just passing over it does nothing yet
+    h.hover_files(237.0 + 60.0, 16.0);
+    h.hover_files(237.0 + 60.0, 16.0);
+    assert_eq!(active(&h), Some(t2), "the tab must not flip the moment files cross it");
+    for _ in 0..10 {
+        h.hover_files(237.0 + 60.0, 16.0);
+    }
+    assert_eq!(active(&h), Some(t1), "holding files over the tab should open it");
+}
+
+#[test]
+fn transfers_of_a_pane_not_on_screen_show_in_the_corner() {
+    use ownssh::types::TransferResult;
+    use ownssh::ui::transfers::{Direction, Hub, Status};
+    let mut h = Harness::new();
+    let toast = |h: &Harness| h.ctx.memory(|m| m.area_rect(egui::Id::new("transfer-toasts")));
+    h.frame(vec![]);
+    assert!(toast(&h).is_none());
+
+    let hub = Hub::of(&h.ctx);
+    // Owned by a pane that is not on screen (here: no such pane at all, as after closing it)
+    let id = hub.begin(424242, None, Direction::Up, "backup.tar".into(), None);
+    h.frame(vec![]);
+    h.frame(vec![]); // the first frame only measures the card
+    let r = toast(&h).expect("a card for the running upload");
+    assert!(r.right() > 1200.0 && r.bottom() > 700.0, "should sit in the bottom-right corner: {r:?}");
+
+    hub.finish(id, Ok(TransferResult { saved: 1, skipped: 0 }));
+    h.frame(vec![]);
+    assert_eq!(hub.rows(None)[0].status, Status::Done);
+    assert!(toast(&h).is_some(), "the finished upload stays up to show its check mark");
+}

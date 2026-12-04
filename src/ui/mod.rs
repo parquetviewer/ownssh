@@ -10,6 +10,7 @@ pub mod layout;
 pub mod sidebar;
 pub mod term_view;
 pub mod theme;
+pub mod transfers;
 
 use crate::core::Core;
 use std::future::Future;
@@ -34,6 +35,45 @@ impl<T: Send + 'static> Pending<T> {
     pub fn take(&self) -> Option<T> {
         self.0.lock().unwrap().take()
     }
+}
+
+/// True while files from the OS (Explorer, Finder) are being dragged over the window.
+pub fn os_files_hovering(ctx: &eframe::egui::Context) -> bool {
+    ctx.input(|i| !i.raw.hovered_files.is_empty())
+}
+
+/// Where the pointer is, also during a drag of OS files. Windows tells egui
+/// nothing while such a drag is over the window — winit drops the position the
+/// OS hands it, and no mouse moves arrive — so the cursor is asked for directly.
+pub fn pointer_pos(ctx: &eframe::egui::Context) -> Option<eframe::egui::Pos2> {
+    #[cfg(windows)]
+    if os_files_hovering(ctx) || !ctx.input(|i| i.raw.dropped_files.is_empty()) {
+        if let Some(p) = os_cursor_pos(ctx) {
+            return Some(p);
+        }
+    }
+    ctx.input(|i| i.pointer.latest_pos())
+}
+
+#[cfg(windows)]
+fn os_cursor_pos(ctx: &eframe::egui::Context) -> Option<eframe::egui::Pos2> {
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetCursorPos(point: *mut Point) -> i32;
+    }
+    let inner = ctx.input(|i| i.viewport().inner_rect)?;
+    let mut p = Point { x: 0, y: 0 };
+    // SAFETY: GetCursorPos only writes the POINT it is given
+    if unsafe { GetCursorPos(&mut p) } == 0 {
+        return None;
+    }
+    let ppp = ctx.pixels_per_point();
+    Some(eframe::egui::Pos2::new(p.x as f32 / ppp, p.y as f32 / ppp) - inner.min.to_vec2())
 }
 
 /// `Response::dnd_release_payload`, minus a trap: egui's `take_payload` removes whatever

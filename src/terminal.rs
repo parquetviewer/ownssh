@@ -383,6 +383,27 @@ mod screen_capture_tests {
         assert!(after.contains("kept"), "shell output was wiped: {after:?}");
         assert!(after.contains("[screen is terminating]"), "{after:?}");
     }
+
+    /// Bytes GNU screen 4.09 sends on start and on Ctrl+A d, captured from a 50x12 pty.
+    /// The soft reset at the start used to move the cursor home just before screen
+    /// saved it, so the detach put it back on row 0 and "[detached from …]" and every
+    /// prompt after it were written over the old output.
+    #[test]
+    fn detaching_from_gnu_screen_returns_below_the_command() {
+        let s = TerminalSession::detached(TerminalSize { cols: 50, rows: 12 }, Arc::new(|| {}));
+        s.feed(b"user@host:~$ echo one\r\none\r\nuser@host:~$ screen -S x\r\n");
+        s.feed(b"\x1b[!p\x1b[?3;4l\x1b[4l\x1b>\x1b[?1049h\x1b[22;0;0t\x1b[4l\x1b[?1h\x1b=\x1b[0m\x1b(B\x1b[1;12r\x1b[H\x1b[2J\x1b[H\x1b[2J");
+        for i in 1..=30 {
+            s.feed(format!("inside-line-{i}\r\n").as_bytes());
+        }
+        s.feed(b"\x1b[?1l\x1b>\x1b[12;1H\r\n\x1b[?1049l\x1b[23;0;0t[detached from 960.x]\r\nuser@host:~$ ");
+        let rows: Vec<String> = text(&s).split('|').map(str::to_string).collect();
+        assert_eq!(
+            rows[..5],
+            ["user@host:~$ echo one", "one", "user@host:~$ screen -S x", "[detached from 960.x]", "user@host:~$"],
+            "{rows:?}"
+        );
+    }
 }
 
 

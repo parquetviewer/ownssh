@@ -15,7 +15,10 @@ pub struct StreamFilter {
     carry: Vec<u8>,
 }
 
-const SOFT_RESET: &[u8] = b"\x1b[?25h\x1b[4l\x1b[?6l\x1b[?1l\x1b>\x1b[0m\x1b[r\x1b(B";
+/// What DECSTR does in xterm. The scroll region is reset between a cursor save and
+/// restore because `ESC [ r` also moves the cursor home, and a soft reset must not:
+/// GNU screen sends one right before it saves the cursor it returns to on detach.
+const SOFT_RESET: &[u8] = b"\x1b7\x1b[r\x1b8\x1b[?25h\x1b[4l\x1b[?6l\x1b[?1l\x1b>\x1b[0m\x1b(B";
 /// A control sequence longer than this is not one we rewrite.
 const MAX_SEQUENCE: usize = 48;
 
@@ -138,7 +141,7 @@ mod tests {
 
     #[test]
     fn soft_reset_keeps_the_screen() {
-        assert!(run(&[b"\x1b[!p"]).starts_with("\x1b[?25h"));
+        assert!(run(&[b"\x1b[!p"]).contains("\x1b[?25h"));
     }
 
     #[test]

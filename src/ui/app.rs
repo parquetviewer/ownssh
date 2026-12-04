@@ -2,11 +2,12 @@
 //! right, and whatever modal is open on top.
 
 use super::dialogs::{FormResult, HostKeyPrompt, ServerForm, SettingsDialog, SettingsOutcome, SyncOutcome, SyncSettings};
-use super::file_pane::{self, Backend, FilePane};
+use super::file_pane::{self, Backend, FilePane, PaneDrag};
 use super::layout::{Dir, Id, Layout, Leaf, Node, Tab, TabKind, TabSpec};
 use super::sidebar::{self, ServerDrag, SidebarAction, SidebarState};
 use super::term_view::TerminalView;
 use super::theme::*;
+use super::transfers::{self, Direction, Hub, Status, Transfer};
 use crate::core::Core;
 use crate::events::UiEvent;
 use crate::types::ServerConfig;
@@ -14,12 +15,14 @@ use eframe::egui::{
     self, Align, Align2, CornerRadius, CursorIcon, DragAndDrop, FontId, Key, Layout as EguiLayout, PointerButton, Pos2, Rect,
     RichText, Sense, Stroke, StrokeKind, UiBuilder, Vec2,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 const TAB_BAR_H: f32 = 32.0;
 const GUTTER: f32 = 5.0;
+/// How long files have to be held over a tab before it opens under them.
+const TAB_DWELL: f64 = 0.35;
 
 enum Content {
     Term(TerminalView),
@@ -45,6 +48,8 @@ enum Action {
     OpenServerTab { pane: Id, server_id: String, kind: TabKind },
     Companion { pane: Id, server_id: String, kind: TabKind, split: Option<Dir> },
     OpenLocal { pane: Id, split: Option<Dir> },
+    /// Files from another pane let go over a file tab's header.
+    DropOnTab { pane: Id, tab: Id, drag: Arc<PaneDrag> },
 }
 
 enum Picked {
@@ -67,6 +72,11 @@ pub struct OwnSshApp {
     picked_rx: Receiver<Picked>,
     startup_error: Option<String>,
     actions: Vec<Action>,
+    /// Every tab header drawn this frame, for drops that land on one.
+    tab_hits: Vec<(Rect, Id, Id)>,
+    /// The file tab that something being dragged is held over, and since when.
+    drag_hover: Option<(Id, f64)>,
+    drag_hover_seen: Option<(Id, f64)>,
     /// Developer aid: `OWNSSH_SCREENSHOT=file.png` saves the first settled frame and exits.
     screenshot: Option<(std::path::PathBuf, u32)>,
 }
@@ -92,6 +102,9 @@ impl OwnSshApp {
             picked_rx,
             startup_error,
             actions: vec![],
+            tab_hits: vec![],
+            drag_hover: None,
+            drag_hover_seen: None,
             screenshot: std::env::var_os("OWNSSH_SCREENSHOT").map(|p| (p.into(), 0)),
         }
     }
@@ -148,9 +161,20 @@ impl OwnSshApp {
 
         let pane = self.layout.active_pane;
         let tab = self.layout.open_tab(pane, TabSpec::Terminal(server.id.clone()));
-        self.contents.insert(tab, Content::Term(TerminalView::with_session(self.core.clone(), server, ctx, session)));
+        self.contents.insert(tab, Content::Term(TerminalView::with_session(self.core.clone(), server.clone(), ctx, session)));
         let dir = std::env::current_dir().map(|p| crate::local_fs::to_display_path(&p)).unwrap_or_else(|_| "/".into());
         self.layout.split_and_open(pane, Dir::H, TabSpec::Local(Some(dir)));
+
+        // Transfers of a tab that is not on screen, to show the corner cards
+        let hub = Hub::of(ctx);
+        let progress = |transferred, total| crate::types::Progress { transferred, total, current_file: String::new() };
+        let a = hub.begin(0, Some(server.clone()), Direction::Up, "site-backup-2026-11.tar.gz".into(), None);
+        hub.progress(a, progress(640 << 20, 1024 << 20));
+        let b = hub.begin(0, Some(server.clone()), Direction::Up, "nginx.conf".into(), None);
+        hub.finish(b, Ok(crate::types::TransferResult { saved: 1, skipped: 0 }));
+        let db = self.server("demo-2").unwrap();
+        let c = hub.begin(0, Some(db), Direction::Down, "dump.sql".into(), None);
+        hub.finish(c, Ok(crate::types::TransferResult { saved: 1, skipped: 0 }));
     }
 
     fn reload_servers(&mut self) {
@@ -263,6 +287,12 @@ impl OwnSshApp {
                     }
                 }
                 Action::OpenLocal { pane, split } => self.pick_local_folder(ctx, pane, split),
+                Action::DropOnTab { pane, tab, drag } => {
+                    self.layout.set_active_tab(pane, tab);
+                    if let Some(Content::Files(f)) = self.contents.get_mut(&tab) {
+                        f.drop_pane_drag(&drag);
+                    }
+                }
             }
         }
     }
@@ -380,6 +410,10 @@ impl OwnSshApp {
 
     fn tab_bar(&mut self, ui: &mut egui::Ui, leaf: &Leaf, bar: Rect, active_pane: bool) {
         ui.painter().rect_filled(bar, CornerRadius::ZERO, if active_pane { BG3 } else { BG2 });
+        let pointer = super::pointer_pos(ui.ctx());
+        // Files on the way — from the OS or from another pane — open a file tab they are held over
+        let carrying = super::os_files_hovering(ui.ctx()) || DragAndDrop::has_payload_of_type::<PaneDrag>(ui.ctx());
+        let now = ui.input(|i| i.time);
         let buttons_w = 3.0 * 26.0 + 10.0;
         let strip = Rect::from_min_max(bar.min, Pos2::new(bar.right() - buttons_w, bar.bottom()));
         let tab_w = (180.0_f32).min((strip.width() / leaf.tabs.len().max(1) as f32).max(80.0));
@@ -393,11 +427,37 @@ impl OwnSshApp {
             let color = if tab.kind == TabKind::Local { TEXT_MID } else { server_color(server.as_ref().and_then(|s| s.color.as_deref())) };
 
             let resp = ui.interact(r, egui::Id::new(("tab", tab.id)), Sense::click_and_drag());
+            self.tab_hits.push((r, leaf.id, tab.id));
+            let drop_target = carrying && tab.kind != TabKind::Terminal && pointer.is_some_and(|p| r.contains(p));
             if is_active {
                 ui.painter().rect_filled(r, CornerRadius::ZERO, BG);
                 ui.painter().hline(r.x_range(), r.top() + 1.0, Stroke::new(2.0, color));
             } else if resp.hovered() {
                 ui.painter().rect_filled(r, CornerRadius::ZERO, with_alpha(SURFACE, 150));
+            }
+            if drop_target {
+                let since = match self.drag_hover {
+                    Some((id, at)) if id == tab.id => at,
+                    _ => now,
+                };
+                self.drag_hover_seen = Some((tab.id, since));
+                ui.painter().rect_filled(r, CornerRadius::ZERO, with_alpha(ACCENT, 34));
+                ui.painter().rect_stroke(r.shrink(1.0), CornerRadius::same(3), Stroke::new(1.5, ACCENT), StrokeKind::Inside);
+                if !is_active {
+                    // A short wait, so sweeping across the tab bar does not flip through every tab
+                    let left = TAB_DWELL - (now - since);
+                    if left <= 0.0 {
+                        self.actions.push(Action::SetActiveTab(leaf.id, tab.id));
+                    } else {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left.max(0.01)));
+                    }
+                }
+                // Let go right on the tab: straight into the folder it shows
+                if DragAndDrop::has_payload_of_type::<PaneDrag>(ui.ctx()) && ui.input(|i| i.pointer.any_released()) {
+                    if let Some(drag) = DragAndDrop::take_payload::<PaneDrag>(ui.ctx()) {
+                        self.actions.push(Action::DropOnTab { pane: leaf.id, tab: tab.id, drag });
+                    }
+                }
             }
             ui.painter().circle_filled(Pos2::new(r.left() + 12.0, r.center().y), 3.5, color);
 
@@ -538,7 +598,15 @@ impl OwnSshApp {
             return;
         }
         let paths = file_pane::os_paths(&dropped);
-        let pos = pos.unwrap_or(Pos2::ZERO);
+        let pos = super::pointer_pos(ctx).or(pos).unwrap_or(Pos2::ZERO);
+        // Let go on a file tab's header: that tab opens and takes them
+        if let Some(&(_, pane, tab)) = self.tab_hits.iter().find(|(r, ..)| r.contains(pos)) {
+            if let Some(Content::Files(f)) = self.contents.get_mut(&tab) {
+                f.os_drop(paths);
+                self.layout.set_active_tab(pane, tab);
+                return;
+            }
+        }
         let active = self.layout.active_tab().map(|t| t.id);
         let target = self
             .layout
@@ -708,6 +776,12 @@ impl OwnSshApp {
         self.pump_events(&ctx);
         self.sync_contents(&ctx);
         self.handle_shortcuts(&ctx);
+        self.tab_hits.clear();
+        self.drag_hover_seen = None;
+        if super::os_files_hovering(&ctx) {
+            // No input arrives while the OS drags files over the window; keep looking
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        }
 
         let mut side_actions = vec![];
         egui::Panel::left("sidebar")
@@ -726,7 +800,9 @@ impl OwnSshApp {
             self.draw_node(ui, &root, rect);
         });
 
+        self.drag_hover = self.drag_hover_seen.take();
         self.handle_os_drops(&ctx);
+        self.transfer_toasts(&ctx);
         self.modals(&ctx);
         self.apply_actions(&ctx);
         self.take_screenshot(&ctx);
@@ -734,6 +810,184 @@ impl OwnSshApp {
 }
 
 impl OwnSshApp {
+    /// Transfers of file panes that are not on screen — a tab in the background, or
+    /// one already closed — as cards in the bottom-right corner, one per server.
+    fn transfer_toasts(&mut self, ctx: &egui::Context) {
+        let hub = Hub::of(ctx);
+        if hub.prune() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        let on_screen: HashSet<u64> = self
+            .layout
+            .root
+            .leaves()
+            .into_iter()
+            .filter_map(|l| l.active)
+            .filter_map(|id| match self.contents.get(&id) {
+                Some(Content::Files(f)) => Some(f.uid),
+                _ => None,
+            })
+            .collect();
+        let mut groups: Vec<(Option<ServerConfig>, Vec<Transfer>)> = vec![];
+        for t in hub.rows(None).into_iter().filter(|t| !on_screen.contains(&t.owner)) {
+            let key = t.server.as_ref().map(|s| s.id.clone());
+            match groups.iter_mut().find(|(s, _)| s.as_ref().map(|s| s.id.clone()) == key) {
+                Some((_, rows)) => rows.push(t),
+                None => groups.push((t.server.clone(), vec![t])),
+            }
+        }
+        if groups.is_empty() {
+            return;
+        }
+        egui::Area::new(egui::Id::new("transfer-toasts"))
+            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-14.0, -14.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                for (server, rows) in groups {
+                    self.toast_card(ui, &hub, server, rows);
+                }
+            });
+    }
+
+    fn toast_card(&mut self, ui: &mut egui::Ui, hub: &Hub, server: Option<ServerConfig>, rows: Vec<Transfer>) {
+        let running: Vec<&Transfer> = rows.iter().filter(|t| t.status == Status::Running).collect();
+        let failed = rows.iter().filter(|t| t.status == Status::Error).count();
+        let all_done = running.is_empty() && failed == 0;
+        // The card fades away at the end of the finished rows' stay
+        let fade = if all_done {
+            let left = rows.iter().filter_map(|t| t.finished).map(|f| transfers::LINGER.saturating_sub(f.elapsed())).max().unwrap_or_default();
+            (left.as_secs_f32() / 0.6).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let place = rows[0].place().to_string();
+        let color = server.as_ref().map(|s| server_color(s.color.as_deref())).unwrap_or(TEXT_MID);
+        // Where these came from, if that tab is still open — clicking the card goes there
+        let home = self.layout.root.leaves().into_iter().find_map(|l| {
+            l.tabs
+                .iter()
+                .find(|t| matches!(self.contents.get(&t.id), Some(Content::Files(f)) if f.uid == rows[0].owner))
+                .map(|t| (l.id, t.id))
+        });
+
+        let card = ui.scope_builder(UiBuilder::new().id_salt(("toast", place.as_str())).sense(Sense::click()), |ui| {
+            ui.multiply_opacity(fade);
+            egui::Frame::new()
+                .fill(BG3)
+                .stroke(Stroke::new(1.0, if all_done { with_alpha(GREEN, 120) } else { BORDER }))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(12))
+                .shadow(egui::Shadow { offset: [0, 6], blur: 20, spread: 0, color: egui::Color32::from_black_alpha(130) })
+                .show(ui, |ui| {
+                    ui.set_width(300.0);
+                    let mut dismiss_all = false;
+                    ui.horizontal(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 4.0, color);
+                        ui.with_layout(EguiLayout::right_to_left(Align::Center), |ui| {
+                            if running.is_empty() && ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                                dismiss_all = true;
+                            }
+                            if !running.is_empty() {
+                                let (done, total) =
+                                    running.iter().fold((0u64, 0u64), |(d, t), r| (d + r.progress.transferred, t + r.progress.total));
+                                let verb = if running.iter().all(|r| r.direction == Direction::Up) {
+                                    "Uploading"
+                                } else if running.iter().all(|r| r.direction == Direction::Down) {
+                                    "Downloading"
+                                } else {
+                                    "Copying"
+                                };
+                                let pct = if total > 0 { format!(" {}%", (done as f64 * 100.0 / total as f64).round() as u64) } else { String::new() };
+                                ui.label(RichText::new(format!("{verb}{pct}")).color(ACCENT).size(11.5));
+                                ui.spinner();
+                            } else if failed > 0 {
+                                ui.label(RichText::new("Failed").color(RED).size(11.5));
+                            } else {
+                                ui.label(RichText::new("Done").color(GREEN).size(11.5));
+                                let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                                paint_icon(ui.painter(), r, Icon::Check, GREEN);
+                            }
+                            ui.with_layout(EguiLayout::left_to_right(Align::Center), |ui| {
+                                ui.add(egui::Label::new(RichText::new(&place).strong().color(TEXT)).truncate());
+                            });
+                        });
+                    });
+                    ui.add_space(2.0);
+
+                    const SHOWN: usize = 4;
+                    for t in rows.iter().take(SHOWN) {
+                        ui.horizontal(|ui| {
+                            let (icon, c) = match (t.status, t.direction) {
+                                (Status::Error, _) => (Icon::Warn, RED),
+                                (Status::Done, _) => (Icon::Check, GREEN),
+                                (Status::Skipped, _) => (Icon::Check, TEXT_DIM),
+                                (_, Direction::Up) => (Icon::Upload, ACCENT),
+                                (_, Direction::Down) => (Icon::Download, CYAN),
+                                (_, Direction::Across) => (Icon::Swap, YELLOW),
+                            };
+                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                            paint_icon(ui.painter(), ir, icon, c);
+                            ui.with_layout(EguiLayout::right_to_left(Align::Center), |ui| {
+                                match t.status {
+                                    Status::Running if t.progress.total > 0 => {
+                                        ui.label(RichText::new(format!("{}%", t.progress.percent())).color(TEXT_MID).size(11.0));
+                                    }
+                                    Status::Running => {}
+                                    Status::Done => {
+                                        let word = match t.direction {
+                                            Direction::Up => "uploaded",
+                                            Direction::Down => "downloaded",
+                                            Direction::Across => "copied",
+                                        };
+                                        ui.label(RichText::new(word).color(GREEN).size(11.0));
+                                    }
+                                    Status::Skipped => {
+                                        ui.label(RichText::new("skipped").color(TEXT_DIM).size(11.0));
+                                    }
+                                    Status::Error => {
+                                        if ui.small_button("×").clicked() {
+                                            hub.dismiss(t.id);
+                                        }
+                                    }
+                                }
+                                ui.with_layout(EguiLayout::left_to_right(Align::Center), |ui| {
+                                    ui.add(egui::Label::new(RichText::new(&t.label).color(TEXT).size(12.5)).truncate());
+                                });
+                            });
+                        });
+                        match t.status {
+                            Status::Running => {
+                                ui.add(egui::ProgressBar::new(t.progress.percent() as f32 / 100.0).desired_height(4.0).fill(color));
+                            }
+                            Status::Error => {
+                                ui.add(egui::Label::new(RichText::new(t.error.clone().unwrap_or_default()).color(RED).size(11.0)).truncate());
+                            }
+                            _ => {}
+                        }
+                    }
+                    if rows.len() > SHOWN {
+                        ui.label(RichText::new(format!("+{} more", rows.len() - SHOWN)).color(TEXT_DIM).size(11.0));
+                    }
+                    if dismiss_all {
+                        for t in &rows {
+                            hub.dismiss(t.id);
+                        }
+                    }
+                });
+        });
+        if let Some((pane, tab)) = home {
+            let resp = card.response.on_hover_cursor(CursorIcon::PointingHand);
+            if resp.clicked() {
+                self.actions.push(Action::SetActiveTab(pane, tab));
+            }
+        }
+        if fade < 1.0 {
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn take_screenshot(&mut self, ctx: &egui::Context) {
         let Some((path, frames)) = &mut self.screenshot else { return };
         *frames += 1;

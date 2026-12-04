@@ -148,6 +148,73 @@ pub fn open_with_os(p: &str) -> Result<()> {
     open::that(native(p)).with_context(|| format!("cannot open {p}"))
 }
 
+/// Lets the user pick the program that opens `p`, instead of the default one.
+/// On Windows that is the system "How do you want to open this file?" dialog;
+/// elsewhere there is no such dialog to call, so an application is picked from disk.
+pub async fn open_with_chooser(p: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        // The dialog is modal and wants COM, so it gets a thread of its own
+        let path = p.to_path_buf();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(windows_open_with(&path));
+        });
+        let hr = rx.await.context("the Open with dialog went away")?;
+        // Closing the dialog without a choice is not an error
+        const CANCELLED: i32 = 0x8007_04C7_u32 as i32;
+        if hr < 0 && hr != CANCELLED {
+            anyhow::bail!("cannot open {} (error 0x{:08X})", p.display(), hr as u32);
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let mut dialog = rfd::AsyncFileDialog::new().set_title("Open with…");
+        if cfg!(target_os = "macos") {
+            dialog = dialog.set_directory("/Applications");
+        }
+        let Some(app) = dialog.pick_file().await else { return Ok(()) };
+        open::with(p, app.path().to_string_lossy().as_ref()).with_context(|| format!("cannot open {}", p.display()))
+    }
+}
+
+/// The system "How do you want to open this file?" dialog. Returns its HRESULT.
+#[cfg(windows)]
+fn windows_open_with(path: &Path) -> i32 {
+    use std::os::windows::ffi::OsStrExt;
+    #[repr(C)]
+    struct OpenAsInfo {
+        file: *const u16,
+        class: *const u16,
+        flags: u32,
+    }
+    const OAIF_ALLOW_REGISTRATION: u32 = 0x1;
+    const OAIF_EXEC: u32 = 0x4;
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHOpenWithDialog(hwnd: *mut std::ffi::c_void, info: *const OpenAsInfo) -> i32;
+    }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut std::ffi::c_void, coinit: u32) -> i32;
+        fn CoUninitialize();
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let info = OpenAsInfo { file: wide.as_ptr(), class: std::ptr::null(), flags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC };
+    // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call, and
+    // COM is initialised on this thread for the call's duration only.
+    unsafe {
+        let init = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+        let hr = SHOpenWithDialog(std::ptr::null_mut(), &info);
+        if init >= 0 {
+            CoUninitialize();
+        }
+        hr
+    }
+}
+
 /// `report.txt` beside an existing one becomes `report (2).txt`.
 pub fn unique_name(dir: &str, name: &str) -> String {
     let is_dir = is_directory(&join_local(dir, name));
