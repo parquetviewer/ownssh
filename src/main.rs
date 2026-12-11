@@ -17,10 +17,18 @@ fn main() -> eframe::Result {
 
     let data_dir = std::env::var_os("OWNSSH_DATA_DIR").map(std::path::PathBuf::from).unwrap_or_else(default_data_dir);
     let profile = data_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    ownssh::applog::init(&data_dir);
+    ownssh::log_info!(
+        "OwnSSH {} starting (pid {}), data in {}",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id(),
+        data_dir.display()
+    );
 
     // A second launch must not open a second copy on the same vault
     let _instance = match ownssh::instance::acquire(&data_dir) {
         ownssh::instance::Acquired::AlreadyRunning => {
+            ownssh::log_info!("another copy is already running; this one quits");
             rfd::MessageDialog::new()
                 .set_title("OwnSSH")
                 .set_description("OwnSSH is already running.")
@@ -61,6 +69,7 @@ fn main() -> eframe::Result {
     )?;
 
     drop(runtime);
+    ownssh::log_info!("OwnSSH closed (pid {})", std::process::id());
     Ok(())
 }
 

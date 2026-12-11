@@ -80,8 +80,21 @@ impl Core {
         let _turn = self.sync_gate.lock().await;
         let result = sync::run_sync(&self.vault, &self.pool).await;
         match &result {
-            Ok(_) => self.events.send(UiEvent::ServersChanged),
+            Ok(r) => {
+                crate::log_info!(
+                    "[sync] done: {} servers, {} changed here, {} peers, {} files rejected",
+                    r.servers,
+                    r.pulled,
+                    r.peers,
+                    r.rejected.len()
+                );
+                for why in &r.rejected {
+                    crate::log_warn!("[sync] rejected {why}");
+                }
+                self.events.send(UiEvent::ServersChanged)
+            }
             Err(e) => {
+                crate::log_error!("[sync] failed: {e:#}");
                 let message = format!("{e:#}");
                 let _ = self.vault.update_sync_state(|s| s.last_error = Some(message));
                 false
@@ -102,9 +115,8 @@ impl Core {
             if this.sync_generation.load(Ordering::SeqCst) != generation {
                 return; // a newer request took over
             }
-            if let Err(e) = this.sync_now().await {
-                eprintln!("[sync] {e:#}");
-            }
+            // sync_now has logged the outcome
+            let _ = this.sync_now().await;
         });
     }
 

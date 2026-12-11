@@ -3,27 +3,36 @@
 //!
 //! The root key is generated once and kept in the OS credential store (Windows
 //! Credential Manager, macOS Keychain) — it never sits on disk in the clear.
-//! Pairing copies this same key to the second device, which is why it lives here
-//! rather than being a per-file secret.
+//! On Windows a second copy sits beside the vault, wrapped by DPAPI (see
+//! `key_backup`). Pairing copies this same key to the second device, which is
+//! why it lives here rather than being a per-file secret.
 //!
-//! Nothing unreadable is destroyed: a vault that fails to open is renamed to
-//! `*.unreadable-<timestamp>` and the app starts empty, recoverable by
-//! re-pairing from another device rather than quietly overwritten.
+//! The key is never replaced because a read of it failed: the credential store
+//! is asked again, then the backup, and if neither has it while a vault is on
+//! disk the app says so and changes nothing. A new key is made only when there
+//! is no vault it would lock out.
+//!
+//! Nothing unreadable is destroyed: a vault that fails to open under the right
+//! key is renamed to `*.unreadable-<timestamp>` and the app starts empty,
+//! recoverable by re-pairing from another device rather than quietly overwritten.
 
 use crate::crypto::{self, ContainerMeta, KEY_SIZE, Key, derive_key, generate_device_id, generate_root_key};
 use crate::durable::write_file_durable;
+use crate::key_backup::KeyFile;
 use crate::pairing::{PairingPayload, encode_pairing};
+use crate::{log_error, log_info, log_warn};
 use crate::sync_model::{
     LocalSecrets, Records, Secrets, records_from_servers, to_servers, tombstone_record, upsert_record,
 };
 use crate::types::{DeviceIdentity, ServerConfig, SyncState, now_ms};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 const VAULT_FILE: &str = "vault.bin";
 /// The vault as it was before the last write — read when vault.bin cannot be.
@@ -32,12 +41,18 @@ const DEVICE_FILE: &str = "device.json";
 const VAULT_KEY_INFO: &str = "local-vault";
 const SYNC_KEY_INFO: &str = "sync-file";
 
+/// The credential store can fail a read now and then; it is asked this many times,
+/// with growing pauses (about 1.5 s in all), before the backup is turned to.
+const KEY_READ_ATTEMPTS: u32 = 5;
+const KEY_RETRY_PAUSE: Duration = Duration::from_millis(150);
+/// After the key could not be found, callers get that error for this long
+/// instead of every vault read waiting out the attempts again.
+const KEY_RETRY_AFTER: Duration = Duration::from_secs(5);
+
 /// Where the root key lives. The OS credential store in production, memory in tests.
 pub trait KeyStore: Send + Sync {
     fn load(&self) -> Result<Option<Key>>;
     fn save(&self, key: &Key) -> Result<()>;
-    /// Moves an unusable key out of the way so a fresh one can be stored.
-    fn discard(&self) -> Result<()>;
 }
 
 pub struct OsKeyStore {
@@ -73,13 +88,6 @@ impl KeyStore for OsKeyStore {
         self.entry()?
             .set_secret(key)
             .map_err(|e| anyhow!("OS credential store refused to keep the root key: {e}"))
-    }
-
-    fn discard(&self) -> Result<()> {
-        match self.entry()?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(anyhow!("could not remove the old root key: {e}")),
-        }
     }
 }
 
@@ -135,6 +143,8 @@ fn upgrade(plaintext: &[u8], device_id: &str) -> Result<VaultData> {
 
 struct Inner {
     root_key: Option<Key>,
+    /// Why the key could not be found last time, and when.
+    key_error: Option<(Instant, String)>,
     identity: Option<DeviceIdentity>,
     cache: Option<VaultData>,
     /// Set when a file on disk could not be decrypted; it is kept, never overwritten.
@@ -144,15 +154,22 @@ struct Inner {
 pub struct Vault {
     dir: PathBuf,
     keys: Box<dyn KeyStore>,
+    /// The second copy of the root key, where the platform has one.
+    backup: Option<KeyFile>,
     inner: Mutex<Inner>,
+}
+
+fn live_servers(data: &VaultData) -> usize {
+    data.records.values().filter(|r| !r.deleted).count()
 }
 
 impl Vault {
     pub fn new(dir: PathBuf, keys: Box<dyn KeyStore>) -> Vault {
         Vault {
+            backup: KeyFile::beside(&dir),
             dir,
             keys,
-            inner: Mutex::new(Inner { root_key: None, identity: None, cache: None, unreadable: false }),
+            inner: Mutex::new(Inner { root_key: None, key_error: None, identity: None, cache: None, unreadable: false }),
         }
     }
 
@@ -180,8 +197,8 @@ impl Vault {
         name.push(format!(".unreadable-{}", now_ms()));
         let kept = file.with_file_name(name);
         match fs::rename(file, &kept) {
-            Ok(()) => eprintln!("[vault] {reason} — kept as {}", kept.display()),
-            Err(e) => eprintln!("[vault] {reason}, and it could not be set aside: {e}"),
+            Ok(()) => log_warn!("[vault] {reason} — kept as {}", kept.display()),
+            Err(e) => log_error!("[vault] {reason}, and it could not be set aside: {e}"),
         }
     }
 
@@ -191,26 +208,130 @@ impl Vault {
         if let Some(key) = g.root_key {
             return Ok(key);
         }
-
-        match self.keys.load() {
-            Ok(Some(key)) => {
+        if let Some((at, why)) = &g.key_error
+            && at.elapsed() < KEY_RETRY_AFTER
+        {
+            bail!("{why}");
+        }
+        match self.find_root_key() {
+            Ok(key) => {
                 g.root_key = Some(key);
-                return Ok(key);
+                g.key_error = None;
+                Ok(key)
             }
-            Ok(None) => {}
-            Err(err) => {
-                // The OS could not give the key back. Start over rather than leaving the
-                // app unusable: the vault is preserved untouched, and the user can
-                // re-pair from the other device.
-                eprintln!("[vault] root key could not be read: {err:#}");
-                g.unreadable = true;
-                let _ = self.keys.discard();
+            Err(e) => {
+                log_error!("[vault] {e:#}");
+                g.key_error = Some((Instant::now(), format!("{e:#}")));
+                Err(e)
             }
         }
+    }
 
-        let key = generate_root_key();
-        self.keys.save(&key)?;
-        g.root_key = Some(key);
+    /// A vault is on disk, so a new key would lock it out.
+    fn has_vault_data(&self) -> bool {
+        self.file(VAULT_FILE).exists() || self.file(VAULT_BACKUP_FILE).exists()
+    }
+
+    /// Whether `key` opens the vault (or its backup) as it is on disk now.
+    fn key_opens_vault(&self, key: &Key) -> bool {
+        let key = derive_key(key, VAULT_KEY_INFO);
+        [VAULT_FILE, VAULT_BACKUP_FILE]
+            .iter()
+            .any(|f| fs::read(self.file(f)).is_ok_and(|bytes| crypto::open(&key, &bytes).is_ok()))
+    }
+
+    /// The credential store's key, asked for a few times. The second value says why there is none.
+    fn read_key_store(&self, fresh: bool) -> (Option<Key>, String) {
+        let mut why = String::new();
+        for attempt in 1..=KEY_READ_ATTEMPTS {
+            match self.keys.load() {
+                Ok(Some(key)) => {
+                    log_info!("[vault] root key read from the OS credential store (attempt {attempt})");
+                    return (Some(key), why);
+                }
+                // A first start: nothing to find, nothing to wait for
+                Ok(None) if fresh => return (None, "has no root key".into()),
+                Ok(None) => why = "has no root key".into(),
+                Err(e) => why = format!("refused: {e:#}"),
+            }
+            log_warn!("[vault] OS credential store {why} (attempt {attempt}/{KEY_READ_ATTEMPTS})");
+            if attempt < KEY_READ_ATTEMPTS {
+                std::thread::sleep(KEY_RETRY_PAUSE * attempt);
+            }
+        }
+        (None, why)
+    }
+
+    /// Finds the root key in the credential store or the backup, and makes sure
+    /// both hold it afterwards. A new key is made only when no vault is on disk.
+    fn find_root_key(&self) -> Result<Key> {
+        let (ring, backup_readable) = match self.backup.as_ref().map(KeyFile::load) {
+            Some(Ok(ring)) => (ring, true),
+            Some(Err(e)) => {
+                log_warn!("[vault] the key backup could not be read: {e:#}");
+                (None, false)
+            }
+            None => (None, false),
+        };
+        let backed_up = ring.as_ref().and_then(|r| r.current);
+        let fresh = !self.has_vault_data() && backed_up.is_none() && ring.as_ref().is_none_or(|r| r.retired.is_empty());
+
+        let (stored, why) = self.read_key_store(fresh);
+        let key = match (stored, backed_up) {
+            (Some(s), Some(b)) if s != b => {
+                // The copies disagree: the one that opens the vault is the real one
+                let key = if !self.key_opens_vault(&s) && self.key_opens_vault(&b) { b } else { s };
+                log_warn!(
+                    "[vault] the credential store and the key backup hold different keys; going with the {}",
+                    if key == s { "credential store" } else { "backup" }
+                );
+                key
+            }
+            (Some(s), _) => s,
+            (None, Some(b)) => {
+                log_warn!("[vault] OS credential store {why}; root key taken from the backup instead");
+                b
+            }
+            (None, None) if fresh => {
+                log_info!("[vault] no vault yet — a new root key is made");
+                generate_root_key()
+            }
+            (None, None) => bail!(
+                "The root key of the vault cannot be found: the OS credential store {why}, and there is no backup of it. \
+                 Nothing in {} was changed or deleted. Pairing with a device that has the same key brings the servers back.",
+                self.dir.display()
+            ),
+        };
+
+        // Both copies are brought in line with the key in use; a key that gets
+        // replaced is kept in the backup, never thrown away
+        let mut stored_ok = stored == Some(key);
+        if !stored_ok {
+            match self.keys.save(&key) {
+                Ok(()) => {
+                    stored_ok = true;
+                    log_info!("[vault] root key written to the OS credential store");
+                }
+                Err(e) => log_warn!("[vault] {e:#}"),
+            }
+        }
+        let mut backup_ok = backed_up == Some(key);
+        if let (Some(file), true) = (&self.backup, backup_readable) {
+            let current = ring.unwrap_or_default();
+            let next = current.with_current(key, stored);
+            if next != current {
+                match file.save(&next) {
+                    Ok(()) => {
+                        backup_ok = true;
+                        log_info!("[vault] key backup updated ({} older keys kept)", next.retired.len());
+                    }
+                    Err(e) => log_warn!("[vault] the key backup could not be written: {e:#}"),
+                }
+            }
+        }
+        if !stored_ok && !backup_ok {
+            bail!("The root key could not be stored anywhere, so nothing is written with it");
+        }
         Ok(key)
     }
 
@@ -266,22 +387,30 @@ impl Vault {
     /// a crash before the disk caught up — costs at most the last change.
     fn try_decrypt(&self, g: &mut Inner) -> Option<VaultData> {
         match self.decrypt_file(g, &self.file(VAULT_FILE)) {
-            Ok(Some(data)) => return Some(data),
+            Ok(Some(data)) => {
+                log_info!("[vault] opened {VAULT_FILE}: {} servers", live_servers(&data));
+                return Some(data);
+            }
             Ok(None) => {}
             Err(err) => {
-                eprintln!("[vault] vault file could not be decrypted: {err:#}");
+                log_error!("[vault] {VAULT_FILE} could not be decrypted: {err:#}");
                 g.unreadable = true;
             }
         }
 
         match self.decrypt_file(g, &self.file(VAULT_BACKUP_FILE)) {
             Ok(Some(data)) => {
-                eprintln!("[vault] vault.bin unusable, loaded the backup copy instead");
+                log_warn!("[vault] {VAULT_FILE} unusable, loaded the backup copy instead: {} servers", live_servers(&data));
                 Some(data)
             }
-            Ok(None) => None,
+            Ok(None) => {
+                if !g.unreadable {
+                    log_info!("[vault] no vault on disk yet");
+                }
+                None
+            }
             Err(err) => {
-                eprintln!("[vault] backup copy could not be decrypted either: {err:#}");
+                log_error!("[vault] {VAULT_BACKUP_FILE} could not be decrypted either: {err:#}");
                 None
             }
         }
@@ -291,6 +420,8 @@ impl Vault {
         if let Some(cache) = &g.cache {
             return Ok(cache.clone());
         }
+        // Without the key there is no vault to show — and none to overwrite with an empty one
+        self.root_key_locked(g)?;
         let data = self.try_decrypt(g).unwrap_or_default();
         g.cache = Some(data.clone());
         Ok(data)
@@ -299,6 +430,8 @@ impl Vault {
     fn set_locked(&self, g: &mut Inner, data: VaultData) -> Result<()> {
         let mut identity = self.identity_locked(g)?;
         identity.seq += 1;
+        // The key first: without it nothing on disk is touched
+        let key = derive_key(&self.root_key_locked(g)?, VAULT_KEY_INFO);
 
         let file = self.file(VAULT_FILE);
         if g.unreadable {
@@ -313,7 +446,6 @@ impl Vault {
             write_file_durable(&self.file(VAULT_BACKUP_FILE), &fs::read(&file)?)?;
         }
 
-        let key = derive_key(&self.root_key_locked(g)?, VAULT_KEY_INFO);
         let container = crypto::seal(
             &key,
             &serde_json::to_vec(&data)?,
@@ -326,6 +458,7 @@ impl Vault {
 
         write_file_durable(&file, &container)?;
         write_file_durable(&self.file(DEVICE_FILE), &serde_json::to_vec_pretty(&identity)?)?;
+        log_info!("[vault] saved: seq {}, {} servers", identity.seq, live_servers(&data));
         g.identity = Some(identity);
         g.cache = Some(data);
         Ok(())
@@ -359,6 +492,7 @@ impl Vault {
 
     pub fn save_server(&self, server: &ServerConfig) -> Result<()> {
         let device_id = self.identity()?.device_id;
+        log_info!("[vault] saving server {:?} ({})", server.name, short_id(&server.id));
         self.update(|v| {
             let secrets = LocalSecrets::from_server(server);
             if secrets.is_empty() {
@@ -372,6 +506,7 @@ impl Vault {
 
     pub fn delete_server(&self, id: &str) -> Result<()> {
         let device_id = self.identity()?.device_id;
+        log_info!("[vault] deleting server {}", short_id(id));
         self.update(|v| {
             v.secrets.remove(id);
             v.records = tombstone_record(&v.records, id, &device_id, now_ms());
@@ -413,20 +548,40 @@ impl Vault {
             .ok_or_else(|| anyhow!("Root key must be 32 bytes"))?;
 
         let mut g = self.inner.lock().unwrap();
-        let current = self.root_key_locked(&mut g)?;
-        if current == incoming {
-            let servers = self.vault_locked(&mut g)?.records.values().filter(|r| !r.deleted).count();
+        // A device whose key is lost can still adopt one — that is how it gets its servers back
+        g.key_error = None;
+        let current = self.root_key_locked(&mut g).ok();
+        if current == Some(incoming) {
+            let servers = live_servers(&self.vault_locked(&mut g)?);
             return Ok(AdoptResult { servers, replaced_key: false });
         }
 
         // Read while the old key still applies; an unreadable vault must not block
-        // adoption — recovering by re-pairing is exactly what this path is for
+        // adoption — recovering by re-pairing is exactly what this path is for.
+        // With no key at all, the vault on disk may well be sealed under the incoming one.
+        if current.is_none() {
+            g.root_key = Some(incoming);
+            g.cache = None;
+        }
         let existing = self.vault_locked(&mut g).unwrap_or_default();
 
+        // The key it replaces stays in the backup, so files sealed under it can still be opened
+        if let Some(file) = &self.backup {
+            match file.load() {
+                Ok(ring) => {
+                    let next = ring.unwrap_or_default().with_current(incoming, current);
+                    if let Err(e) = file.save(&next) {
+                        log_warn!("[vault] the key backup could not be written: {e:#}");
+                    }
+                }
+                Err(e) => log_warn!("[vault] the key backup could not be read, left as it is: {e:#}"),
+            }
+        }
         self.keys.save(&incoming)?;
         g.root_key = Some(incoming);
 
-        let servers = existing.records.values().filter(|r| !r.deleted).count();
+        let servers = live_servers(&existing);
+        log_info!("[vault] root key taken over from a paired device; {servers} servers re-sealed under it");
         self.set_locked(&mut g, existing)?; // re-seal under the adopted key
         Ok(AdoptResult { servers, replaced_key: true })
     }
@@ -446,6 +601,11 @@ impl Vault {
 pub struct AdoptResult {
     pub servers: usize,
     pub replaced_key: bool,
+}
+
+/// Enough of an id to tell servers apart in the log.
+fn short_id(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
 }
 
 fn hostname() -> String {
@@ -488,10 +648,6 @@ impl KeyStore for MemoryKeyStore {
         *self.0.lock().unwrap() = Some(*key);
         Ok(())
     }
-    fn discard(&self) -> Result<()> {
-        *self.0.lock().unwrap() = None;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -527,7 +683,6 @@ mod tests {
         impl KeyStore for Shared {
             fn load(&self) -> Result<Option<Key>> { self.0.load() }
             fn save(&self, k: &Key) -> Result<()> { self.0.save(k) }
-            fn discard(&self) -> Result<()> { self.0.discard() }
         }
 
         let v = Vault::new(dir.path().to_path_buf(), Box::new(Shared(keys.clone())));
@@ -568,7 +723,6 @@ mod tests {
         impl KeyStore for Shared {
             fn load(&self) -> Result<Option<Key>> { self.0.load() }
             fn save(&self, k: &Key) -> Result<()> { self.0.save(k) }
-            fn discard(&self) -> Result<()> { self.0.discard() }
         }
         let v = Vault::new(dir.path().to_path_buf(), Box::new(Shared(keys.clone())));
         v.init().unwrap();
@@ -615,6 +769,149 @@ mod tests {
         // Adopting the same key again is a no-op
         assert!(!b.adopt_root_key(&payload.srk).unwrap().replaced_key);
         assert!(b.adopt_root_key("not a key").is_err());
+    }
+
+    // ---- The root key is never replaced because reading it failed ----
+
+    /// A credential store that can fail reads or lose its key, and counts writes.
+    #[derive(Default)]
+    struct ScriptedKeys {
+        key: Mutex<Option<Key>>,
+        /// Reads that fail before one succeeds; u32::MAX fails them all.
+        failures: Mutex<u32>,
+        saves: Mutex<u32>,
+    }
+    struct Keys(std::sync::Arc<ScriptedKeys>);
+    impl KeyStore for Keys {
+        fn load(&self) -> Result<Option<Key>> {
+            let mut failures = self.0.failures.lock().unwrap();
+            if *failures > 0 {
+                if *failures != u32::MAX {
+                    *failures -= 1;
+                }
+                bail!("Windows ERROR_NO_SUCH_LOGON_SESSION (simulated)");
+            }
+            Ok(*self.0.key.lock().unwrap())
+        }
+        fn save(&self, k: &Key) -> Result<()> {
+            *self.0.saves.lock().unwrap() += 1;
+            *self.0.key.lock().unwrap() = Some(*k);
+            Ok(())
+        }
+    }
+
+    /// A vault in `dir` holding one server, and the store holding its key.
+    fn vault_with_one_server(dir: &Path) -> std::sync::Arc<ScriptedKeys> {
+        let keys = std::sync::Arc::new(ScriptedKeys::default());
+        let v = Vault::new(dir.to_path_buf(), Box::new(Keys(keys.clone())));
+        v.init().unwrap();
+        v.save_server(&server("a")).unwrap();
+        *keys.saves.lock().unwrap() = 0;
+        keys
+    }
+
+    fn reopen(dir: &Path, keys: &std::sync::Arc<ScriptedKeys>) -> Vault {
+        Vault::new(dir.to_path_buf(), Box::new(Keys(keys.clone())))
+    }
+
+    fn set_aside_files(dir: &Path) -> usize {
+        fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".unreadable-")).count()
+    }
+
+    #[test]
+    fn a_read_that_fails_a_few_times_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = vault_with_one_server(dir.path());
+        let key = *keys.key.lock().unwrap();
+        *keys.failures.lock().unwrap() = 2;
+
+        let v = reopen(dir.path(), &keys);
+        v.init().unwrap();
+        assert_eq!(v.servers().unwrap().len(), 1);
+        assert_eq!(*keys.key.lock().unwrap(), key);
+        assert_eq!(*keys.saves.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_lost_key_with_no_backup_changes_nothing_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = vault_with_one_server(dir.path());
+        let key = *keys.key.lock().unwrap();
+        let _ = fs::remove_file(dir.path().join(crate::key_backup::KEY_FILE));
+        let before = fs::read(dir.path().join(VAULT_FILE)).unwrap();
+
+        for broken in [u32::MAX, 0] {
+            // Refusing every read, then answering that there is no key at all
+            *keys.failures.lock().unwrap() = broken;
+            if broken == 0 {
+                *keys.key.lock().unwrap() = None;
+            }
+            let v = reopen(dir.path(), &keys);
+            let err = v.init().unwrap_err();
+            assert!(format!("{err:#}").contains("Nothing in"), "{err:#}");
+            assert!(v.servers().is_err());
+            assert!(v.save_server(&server("b")).is_err());
+        }
+
+        assert_eq!(*keys.saves.lock().unwrap(), 0, "no new key may be made");
+        assert_eq!(fs::read(dir.path().join(VAULT_FILE)).unwrap(), before);
+        assert_eq!(set_aside_files(dir.path()), 0);
+
+        // Pairing with a device that has the key brings everything back
+        *keys.key.lock().unwrap() = None;
+        let v = reopen(dir.path(), &keys);
+        let adopted = v.adopt_root_key(&STANDARD.encode(key.unwrap())).unwrap();
+        assert_eq!(adopted.servers, 1);
+        assert_eq!(v.servers().unwrap().len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_backup_stands_in_for_a_credential_store_that_lost_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = vault_with_one_server(dir.path());
+        let key = *keys.key.lock().unwrap();
+
+        *keys.key.lock().unwrap() = None;
+        let v = reopen(dir.path(), &keys);
+        v.init().unwrap();
+        assert_eq!(v.servers().unwrap().len(), 1);
+        // And the credential store has it again
+        assert_eq!(*keys.key.lock().unwrap(), key);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_wrong_key_in_the_credential_store_loses_to_the_one_that_opens_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = vault_with_one_server(dir.path());
+        let key = keys.key.lock().unwrap().unwrap();
+
+        // What used to happen: the credential store ends up with a new random key
+        let wrong = generate_root_key();
+        *keys.key.lock().unwrap() = Some(wrong);
+        let v = reopen(dir.path(), &keys);
+        v.init().unwrap();
+        assert_eq!(v.servers().unwrap().len(), 1);
+        assert_eq!(*keys.key.lock().unwrap(), Some(key));
+        assert_eq!(set_aside_files(dir.path()), 0);
+
+        // The replaced key is kept, not thrown away
+        let ring = KeyFile::beside(dir.path()).unwrap().load().unwrap().unwrap();
+        assert_eq!(ring.current, Some(key));
+        assert!(ring.retired.contains(&wrong));
+    }
+
+    #[test]
+    fn a_first_start_makes_a_key_and_backs_it_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = std::sync::Arc::new(ScriptedKeys::default());
+        let v = reopen(dir.path(), &keys);
+        v.init().unwrap();
+        let key = keys.key.lock().unwrap().expect("a key in the credential store");
+        if let Some(file) = KeyFile::beside(dir.path()) {
+            assert_eq!(file.load().unwrap().unwrap().current, Some(key));
+        }
     }
 
     #[test]

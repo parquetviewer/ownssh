@@ -47,10 +47,10 @@ impl KnownHosts {
         match serde_json::to_vec_pretty(hosts) {
             Ok(json) => {
                 if let Err(e) = write_file_durable(&self.path, &json) {
-                    eprintln!("[known-hosts] could not save: {e}");
+                    crate::log_error!("[known-hosts] could not save: {e}");
                 }
             }
-            Err(e) => eprintln!("[known-hosts] could not serialise: {e}"),
+            Err(e) => crate::log_error!("[known-hosts] could not serialise: {e}"),
         }
     }
 

@@ -2,12 +2,14 @@
 //!
 //! The library holds everything that is not pixels; `main.rs` and `ui` draw it.
 
+pub mod applog;
 pub mod core;
 pub mod crypto;
 pub mod durable;
 pub mod events;
 pub mod file_watcher;
 pub mod instance;
+pub mod key_backup;
 pub mod known_hosts;
 pub mod local_fs;
 pub mod pairing;
