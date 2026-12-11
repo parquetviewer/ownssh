@@ -14,7 +14,7 @@ use crate::types::{
     never_transferred_note,
 };
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, DragAndDrop, FontId, Key, Layout, PointerButton, Pos2, Rect, RichText,
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, DragAndDrop, FontId, Key, Layout, PointerButton, Pos2, Rect, RichText,
     Sense, Stroke, StrokeKind, Vec2,
 };
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -29,6 +29,12 @@ use std::time::{Duration, Instant};
 /// can genuinely be quiet for a while — and the ✕ only hides a row, so offering
 /// it to a transfer that turns out to be alive costs nothing.
 const STALL: Duration = Duration::from_secs(30);
+
+/// The transfer list under the files: a header line, then rows of this height,
+/// at most this many on screen before the rest scroll.
+const TRANSFER_HEAD_H: f32 = 26.0;
+const TRANSFER_ROW_H: f32 = 44.0;
+const TRANSFER_ROWS_SHOWN: usize = 3;
 
 static NEXT_UID: AtomicU64 = AtomicU64::new(1);
 
@@ -224,6 +230,8 @@ pub struct FilePane {
     next_token: u64,
     /// A drag from another pane is over one of this pane's folder rows.
     drop_row_hovered: bool,
+    /// The transfer list shows only its header line.
+    transfers_folded: bool,
     /// Where the list was last drawn — the app asks which pane an OS drop landed on.
     pub last_rect: Rect,
 }
@@ -258,6 +266,7 @@ impl FilePane {
             roots: vec![],
             next_token: 1,
             drop_row_hovered: false,
+            transfers_folded: false,
             last_rect: Rect::NOTHING,
         };
         pane.start();
@@ -275,6 +284,16 @@ impl FilePane {
             Backend::Remote(s) => Some(s),
             Backend::Local { .. } => None,
         }
+    }
+
+    /// Names of the selected entries, sorted.
+    pub fn selected_names(&self) -> Vec<String> {
+        self.selected.iter().cloned().collect()
+    }
+
+    /// The folder on screen, once listed.
+    pub fn current_dir(&self) -> Option<&str> {
+        self.current.as_deref()
     }
 
     pub fn is_local(&self) -> bool {
@@ -341,11 +360,20 @@ impl FilePane {
                     self.loading = false;
                     match result {
                         Ok(entries) => {
+                            // A refresh of the same folder (after a transfer, a delete) keeps
+                            // what is still there selected; another folder starts afresh
+                            if self.current.as_deref() == Some(path.as_str()) {
+                                self.selected.retain(|n| entries.iter().any(|e| &e.name == n));
+                                if self.anchor.as_ref().is_some_and(|a| !self.selected.contains(a)) {
+                                    self.anchor = None;
+                                }
+                            } else {
+                                self.selected.clear();
+                                self.anchor = None;
+                            }
                             self.entries = entries;
                             self.path_input = path.clone();
                             self.current = Some(path);
-                            self.selected.clear();
-                            self.anchor = None;
                         }
                         Err(e) => self.error = e,
                     }
@@ -876,6 +904,17 @@ impl FilePane {
         self.anchor = Some(name.to_string());
     }
 
+    /// What a click did to the selection, in the log — a report that Shift or Ctrl
+    /// clicks do nothing can then be checked against what the app actually saw.
+    fn log_click(&self, name: &str, ctrl: bool, shift: bool) {
+        if ctrl || shift || self.selected.len() > 1 {
+            crate::log_info!(
+                "[files] click on {name:?} (ctrl {ctrl}, shift {shift}): {} selected",
+                self.selected.len()
+            );
+        }
+    }
+
     // ---- Drawing ----
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
@@ -896,9 +935,14 @@ impl FilePane {
             });
         }
 
-        // The transfer list sits under the table and takes what it needs
+        // The transfer list sits under the table: a header line, and below it at most
+        // a few rows (the rest scroll), so the files keep most of the pane
         let rows = self.hub.rows(Some(self.uid));
-        let transfers_height = if rows.is_empty() { 0.0 } else { (rows.len().min(4) as f32) * 46.0 + 6.0 };
+        let transfers_height = match rows.len() {
+            0 => 0.0,
+            _ if self.transfers_folded => TRANSFER_HEAD_H,
+            n => TRANSFER_HEAD_H + n.min(TRANSFER_ROWS_SHOWN) as f32 * TRANSFER_ROW_H + 4.0,
+        };
         let list_rect = Rect::from_min_max(
             ui.cursor().min,
             Pos2::new(rect.right(), (rect.bottom() - transfers_height).max(ui.cursor().min.y + 60.0)),
@@ -908,7 +952,10 @@ impl FilePane {
         ui.advance_cursor_after_rect(list_rect);
 
         if !rows.is_empty() {
-            self.transfers_view(ui, &rows);
+            let area = Rect::from_min_max(Pos2::new(rect.left(), list_rect.bottom()), rect.right_bottom());
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(Layout::top_down(Align::Min)));
+            child.set_clip_rect(area.intersect(ui.clip_rect()));
+            self.transfers_view(&mut child, area, &rows);
         }
         self.drop_overlay(ui, rect);
         self.dialogs(ui.ctx());
@@ -1188,8 +1235,11 @@ impl FilePane {
                 if resp.clicked() && !renaming {
                     let m = ui.input(|i| i.modifiers);
                     self.select_entry(&entry.name, m.command || m.ctrl, m.shift, &sorted);
+                    self.log_click(&entry.name, m.command || m.ctrl, m.shift);
                 }
-                if resp.double_clicked() && !renaming {
+                // Two quick Ctrl or Shift clicks are a selection, not an "open"
+                let picking = ui.input(|i| i.modifiers.command || i.modifiers.ctrl || i.modifiers.shift);
+                if resp.double_clicked() && !renaming && !picking {
                     open_entry = Some(entry.clone());
                 }
                 if resp.secondary_clicked() && !self.selected.contains(&entry.name) {
@@ -1323,60 +1373,151 @@ impl FilePane {
         }
     }
 
-    fn transfers_view(&mut self, ui: &mut egui::Ui, rows: &[super::transfers::Transfer]) {
+    /// The pane's transfers in `area`: a header that folds the list away, then one
+    /// fixed-height row per transfer, scrolling past `TRANSFER_ROWS_SHOWN`.
+    fn transfers_view(&mut self, ui: &mut egui::Ui, area: Rect, rows: &[super::transfers::Transfer]) {
         let mut hide = vec![];
-        ui.separator();
-        for t in rows {
-            let stalled = t.status == Status::Running && t.updated.elapsed() > STALL;
-            egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 3)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (arrow, color) = match (t.status, t.direction) {
-                        (Status::Error, _) => (Icon::Warn, RED),
-                        (Status::Done, _) => (Icon::Check, GREEN),
-                        (_, Direction::Up) => (Icon::Upload, ACCENT),
-                        (_, Direction::Down) => (Icon::Download, CYAN),
-                        (_, Direction::Across) => (Icon::Swap, YELLOW),
-                    };
-                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                    paint_icon(ui.painter(), ir, arrow, color);
-                    ui.label(RichText::new(&t.label).strong());
-                    if let Some(d) = &t.detail {
-                        ui.label(RichText::new(d).color(TEXT_DIM).size(11.0));
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if (t.status != Status::Running || stalled) && ui.small_button("×").clicked() {
+
+        // Header: what is going on overall; a click folds or unfolds the rows
+        let head = Rect::from_min_size(area.min, Vec2::new(area.width(), TRANSFER_HEAD_H));
+        let head_resp = ui.allocate_rect(head, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let p = ui.painter();
+        p.rect_filled(head, CornerRadius::ZERO, BG2);
+        p.hline(head.x_range(), head.top(), Stroke::new(1.0, BORDER));
+        let chevron = Rect::from_center_size(Pos2::new(head.left() + 14.0, head.center().y), Vec2::splat(8.0));
+        let tri = if self.transfers_folded {
+            vec![chevron.left_top(), chevron.left_bottom(), chevron.right_center()]
+        } else {
+            vec![chevron.left_top(), chevron.right_top(), chevron.center_bottom()]
+        };
+        p.add(egui::Shape::convex_polygon(tri, TEXT_MID, Stroke::NONE));
+        let running: Vec<_> = rows.iter().filter(|t| t.status == Status::Running).collect();
+        let failed = rows.iter().filter(|t| t.status == Status::Error).count();
+        let summary = if !running.is_empty() {
+            let (done, total) = running.iter().fold((0u64, 0u64), |(d, t), r| (d + r.progress.transferred, t + r.progress.total));
+            let pct = if total > 0 { format!(" · {}%", (done as f64 * 100.0 / total as f64).round() as u64) } else { String::new() };
+            format!("{} running{pct}", running.len())
+        } else if failed > 0 {
+            format!("{failed} failed")
+        } else {
+            "done".to_string()
+        };
+        let title = p.text(Pos2::new(head.left() + 26.0, head.center().y), Align2::LEFT_CENTER, format!("Transfers ({})", rows.len()), FontId::proportional(12.0), TEXT);
+        p.text(
+            Pos2::new(title.right() + 8.0, head.center().y),
+            Align2::LEFT_CENTER,
+            summary,
+            FontId::proportional(11.5),
+            if failed > 0 && running.is_empty() { RED } else { ACCENT },
+        );
+        // Finished rows can be cleared in one go (the button sits over the header,
+        // so a click on it does not also fold the list)
+        let finished: Vec<u64> = rows.iter().filter(|t| t.status != Status::Running).map(|t| t.id).collect();
+        if !finished.is_empty() {
+            let r = Rect::from_min_size(Pos2::new(head.right() - 58.0, head.top() + 3.0), Vec2::new(50.0, TRANSFER_HEAD_H - 6.0));
+            if ui.put(r, egui::Button::new(RichText::new("Clear").size(11.0)).small()).on_hover_text("Hide finished transfers").clicked() {
+                hide.extend(finished);
+            }
+        }
+        if head_resp.clicked() {
+            self.transfers_folded = !self.transfers_folded;
+        }
+
+        if !self.transfers_folded {
+            let list = Rect::from_min_max(Pos2::new(area.left(), head.bottom()), area.right_bottom());
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list).layout(Layout::top_down(Align::Min)));
+            child.spacing_mut().item_spacing.y = 0.0;
+            egui::ScrollArea::vertical()
+                .id_salt(("transfers", self.uid))
+                .auto_shrink(false)
+                .max_height(list.height())
+                .show_rows(&mut child, TRANSFER_ROW_H, rows.len(), |ui, range| {
+                    for t in &rows[range] {
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TRANSFER_ROW_H), Sense::hover());
+                        if self.transfer_row(ui, r, t) {
                             hide.push(t.id);
                         }
-                        if t.status == Status::Running && t.progress.total > 0 {
-                            ui.label(
-                                RichText::new(format!("{} / {}", format_size(t.progress.transferred), format_size(t.progress.total)))
-                                    .color(TEXT_DIM)
-                                    .size(11.0),
-                            );
-                        }
-                    });
+                    }
                 });
-                match t.status {
-                    Status::Running => {
-                        let pct = t.progress.percent() as f32 / 100.0;
-                        ui.add(egui::ProgressBar::new(pct).desired_height(6.0).fill(ACCENT));
-                        if !t.progress.current_file.is_empty() {
-                            ui.label(RichText::new(&t.progress.current_file).color(TEXT_DIM).size(11.0));
-                        }
-                        if stalled {
-                            ui.label(RichText::new("No news for a while — still waiting").color(YELLOW).size(11.0));
-                        }
-                    }
-                    Status::Error => {
-                        ui.label(RichText::new(t.error.clone().unwrap_or_default()).color(RED).size(11.0));
-                    }
-                    _ => {}
-                }
-            });
         }
         for id in hide {
             self.hub.dismiss(id);
         }
+    }
+
+    /// One transfer: name and size on top, a thin bar, then the file it is on (or
+    /// what went wrong). Returns true when its × was clicked.
+    fn transfer_row(&self, ui: &mut egui::Ui, r: Rect, t: &super::transfers::Transfer) -> bool {
+        let stalled = t.status == Status::Running && t.updated.elapsed() > STALL;
+        let (icon, color) = match (t.status, t.direction) {
+            (Status::Error, _) => (Icon::Warn, RED),
+            (Status::Done, _) => (Icon::Check, GREEN),
+            (Status::Skipped, _) => (Icon::Check, TEXT_DIM),
+            (_, Direction::Up) => (Icon::Upload, ACCENT),
+            (_, Direction::Down) => (Icon::Download, CYAN),
+            (_, Direction::Across) => (Icon::Swap, YELLOW),
+        };
+        let left = r.left() + 32.0;
+        let line1 = r.top() + 11.0;
+        let p = ui.painter();
+        paint_icon(p, Rect::from_min_size(Pos2::new(r.left() + 10.0, line1 - 7.0), Vec2::splat(14.0)), icon, color);
+
+        // Right side first, so the name knows how much room is left
+        let mut right = r.right() - 10.0;
+        let mut dismissed = false;
+        if t.status != Status::Running || stalled {
+            let b = Rect::from_min_size(Pos2::new(right - 18.0, line1 - 9.0), Vec2::splat(18.0));
+            dismissed = ui.put(b, egui::Button::new("×").small()).on_hover_text("Hide").clicked();
+            right -= 24.0;
+        }
+        let side = match t.status {
+            Status::Running if t.progress.total > 0 => {
+                format!("{} / {}", format_size(t.progress.transferred), format_size(t.progress.total))
+            }
+            Status::Running => String::new(),
+            Status::Done => match t.direction {
+                Direction::Up => "uploaded",
+                Direction::Down => "downloaded",
+                Direction::Across => "copied",
+            }
+            .to_string(),
+            Status::Skipped => "skipped".to_string(),
+            Status::Error => "failed".to_string(),
+        };
+        let p = ui.painter();
+        let side_w = if side.is_empty() {
+            0.0
+        } else {
+            p.text(Pos2::new(right, line1), Align2::RIGHT_CENTER, side, FontId::proportional(11.0), if t.status == Status::Error { RED } else { TEXT_DIM })
+                .width()
+        };
+        let name_clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(left, r.top()), Pos2::new(right - side_w - 10.0, r.bottom())).intersect(ui.clip_rect()));
+        let name = name_clip.text(Pos2::new(left, line1), Align2::LEFT_CENTER, &t.label, FontId::proportional(12.5), TEXT);
+        if let Some(d) = &t.detail {
+            name_clip.text(Pos2::new(name.right() + 8.0, line1), Align2::LEFT_CENTER, d, FontId::proportional(11.0), TEXT_DIM);
+        }
+
+        // The bar, then one line under it
+        let bar = Rect::from_min_max(Pos2::new(left, r.top() + 21.0), Pos2::new(r.right() - 10.0, r.top() + 25.0));
+        let (fill, below, below_color) = match t.status {
+            Status::Running => (
+                t.progress.percent() as f32 / 100.0,
+                if stalled { "No news for a while — still waiting".to_string() } else { t.progress.current_file.clone() },
+                if stalled { YELLOW } else { TEXT_DIM },
+            ),
+            Status::Error => (0.0, t.error.clone().unwrap_or_default(), RED),
+            _ => (1.0, String::new(), TEXT_DIM),
+        };
+        p.rect_filled(bar, CornerRadius::same(2), SURFACE);
+        if fill > 0.0 {
+            let done = Rect::from_min_max(bar.min, Pos2::new(bar.left() + bar.width() * fill.clamp(0.0, 1.0), bar.bottom()));
+            p.rect_filled(done, CornerRadius::same(2), if t.status == Status::Running { ACCENT } else { with_alpha(GREEN, 140) });
+        }
+        if !below.is_empty() {
+            let clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(left, r.top()), Pos2::new(r.right() - 10.0, r.bottom())).intersect(ui.clip_rect()));
+            clip.text(Pos2::new(left, r.top() + 35.0), Align2::LEFT_CENTER, below, FontId::proportional(11.0), below_color);
+        }
+        dismissed
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {

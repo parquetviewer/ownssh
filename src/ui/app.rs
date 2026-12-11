@@ -20,6 +20,10 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 const TAB_BAR_H: f32 = 32.0;
+/// Corner transfer cards: default size and limits (width, height of the list).
+const TOAST_DEFAULT_SIZE: Vec2 = Vec2::new(300.0, 150.0);
+const TOAST_MIN_SIZE: Vec2 = Vec2::new(220.0, 40.0);
+const TOAST_MAX_SIZE: Vec2 = Vec2::new(640.0, 600.0);
 const GUTTER: f32 = 5.0;
 /// How long files have to be held over a tab before it opens under them.
 const TAB_DWELL: f64 = 0.35;
@@ -77,6 +81,9 @@ pub struct OwnSshApp {
     /// The file tab that something being dragged is held over, and since when.
     drag_hover: Option<(Id, f64)>,
     drag_hover_seen: Option<(Id, f64)>,
+    /// Size of the corner transfer cards: their width, and how tall a card's list may
+    /// grow before it scrolls. Changed with the grip on the cards' top-left corner.
+    toast_size: Vec2,
     /// Developer aid: `OWNSSH_SCREENSHOT=file.png` saves the first settled frame and exits.
     screenshot: Option<(std::path::PathBuf, u32)>,
 }
@@ -105,6 +112,7 @@ impl OwnSshApp {
             tab_hits: vec![],
             drag_hover: None,
             drag_hover_seen: None,
+            toast_size: TOAST_DEFAULT_SIZE,
             screenshot: std::env::var_os("OWNSSH_SCREENSHOT").map(|p| (p.into(), 0)),
         }
     }
@@ -756,6 +764,14 @@ impl OwnSshApp {
         &mut self.layout
     }
 
+    /// The file pane shown by a tab, if it is one.
+    pub fn file_pane(&self, tab: Id) -> Option<&FilePane> {
+        match self.contents.get(&tab)? {
+            Content::Files(p) => Some(p),
+            Content::Term(_) => None,
+        }
+    }
+
     pub fn servers(&self) -> &[ServerConfig] {
         &self.servers
     }
@@ -839,15 +855,45 @@ impl OwnSshApp {
         if groups.is_empty() {
             return;
         }
+        // Starts in the bottom-right corner; dragged anywhere on the window from there.
+        // Pinned by that corner, so the grip that resizes it sits top-left.
+        let corner = ctx.content_rect().right_bottom() - Vec2::splat(14.0);
         egui::Area::new(egui::Id::new("transfer-toasts"))
-            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-14.0, -14.0))
+            .pivot(Align2::RIGHT_BOTTOM)
+            .default_pos(corner)
+            .movable(true)
+            .constrain(true)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
                 for (server, rows) in groups {
                     self.toast_card(ui, &hub, server, rows);
                 }
+                self.toast_grip(ui);
             });
+    }
+
+    /// The grip in the cards' top-left corner: dragging it makes them wider and
+    /// their lists taller, or narrower and shorter.
+    fn toast_grip(&mut self, ui: &mut egui::Ui) {
+        let top_left = ui.min_rect().left_top();
+        let grip = Rect::from_min_size(top_left, Vec2::splat(16.0));
+        let resp = ui
+            .interact(grip, ui.id().with("toast-grip"), Sense::drag())
+            .on_hover_cursor(CursorIcon::ResizeNwSe)
+            .on_hover_text("Drag to resize");
+        if resp.dragged() {
+            // The cards are pinned by their bottom-right corner: pulling this one up
+            // and left grows them
+            let d = resp.drag_delta();
+            self.toast_size = (self.toast_size - d).clamp(TOAST_MIN_SIZE, TOAST_MAX_SIZE);
+        }
+        let color = if resp.hovered() || resp.dragged() { TEXT_MID } else { TEXT_DIM };
+        let p = ui.painter();
+        for i in 1..=3 {
+            let o = 3.0 + i as f32 * 3.0;
+            p.line_segment([top_left + Vec2::new(o, 3.0), top_left + Vec2::new(3.0, o)], Stroke::new(1.0, color));
+        }
     }
 
     fn toast_card(&mut self, ui: &mut egui::Ui, hub: &Hub, server: Option<ServerConfig>, rows: Vec<Transfer>) {
@@ -880,7 +926,7 @@ impl OwnSshApp {
                 .inner_margin(egui::Margin::same(12))
                 .shadow(egui::Shadow { offset: [0, 6], blur: 20, spread: 0, color: egui::Color32::from_black_alpha(130) })
                 .show(ui, |ui| {
-                    ui.set_width(300.0);
+                    ui.set_width(self.toast_size.x);
                     let mut dismiss_all = false;
                     ui.horizontal(|ui| {
                         let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
@@ -916,8 +962,13 @@ impl OwnSshApp {
                     });
                     ui.add_space(2.0);
 
-                    const SHOWN: usize = 4;
-                    for t in rows.iter().take(SHOWN) {
+                    // Every row, scrolling once the list is taller than the card allows
+                    egui::ScrollArea::vertical()
+                        .id_salt(("toast-rows", place.as_str()))
+                        .max_height(self.toast_size.y)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                    for t in &rows {
                         ui.horizontal(|ui| {
                             let (icon, c) = match (t.status, t.direction) {
                                 (Status::Error, _) => (Icon::Warn, RED),
@@ -967,9 +1018,7 @@ impl OwnSshApp {
                             _ => {}
                         }
                     }
-                    if rows.len() > SHOWN {
-                        ui.label(RichText::new(format!("+{} more", rows.len() - SHOWN)).color(TEXT_DIM).size(11.0));
-                    }
+                        });
                     if dismiss_all {
                         for t in &rows {
                             hub.dismiss(t.id);

@@ -260,3 +260,120 @@ fn transfers_of_a_pane_not_on_screen_show_in_the_corner() {
     assert_eq!(hub.rows(None)[0].status, Status::Done);
     assert!(toast(&h).is_some(), "the finished upload stays up to show its check mark");
 }
+
+// ---- Selecting several files with Shift and Ctrl ----
+
+impl Harness {
+    /// A click at `(x, y)` with `modifiers` held from before the press until after the
+    /// release. egui-winit reports held keys as an event, and egui keeps them until the next one.
+    fn click_with(&mut self, x: f32, y: f32, modifiers: Modifiers) {
+        let pos = Pos2::new(x, y);
+        let press = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+        self.frame(vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(pos)]);
+        self.frame(vec![press(true)]);
+        self.frame(vec![press(false)]);
+        // Past the double-click window, so the next click is a click of its own
+        self.time += 1.0;
+        self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    }
+}
+
+/// One local file tab on a folder of five files, listed. Returns the tab, the y of
+/// the first row, and the names in the order the rows show them.
+fn folder_of_five(h: &mut Harness, dir: &std::path::Path) -> (u64, Vec<f32>, Vec<String>) {
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+        std::fs::write(dir.join(name), name).unwrap();
+    }
+    let pane = h.app.layout().active_pane;
+    let tab = h.app.layout_mut().open_tab(pane, TabSpec::Local(Some(ownssh::local_fs::to_display_path(dir))));
+    for _ in 0..200 {
+        h.frame(vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        if h.app.file_pane(tab).is_some_and(|p| p.current_dir().is_some()) {
+            break;
+        }
+    }
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    // Plain clicks down the list find each row: where it starts, and which file it shows
+    let selected = |h: &Harness| h.app.file_pane(tab).unwrap().selected_names();
+    let mut bands: Vec<(String, f32, f32)> = Vec::new();
+    for y in (40..500).step_by(3) {
+        let y = y as f32;
+        h.click_with(700.0, y, Modifiers::NONE);
+        let now = selected(h).concat();
+        if now.is_empty() || bands.last().is_some_and(|b| b.0 == now) {
+            if let Some(b) = bands.last_mut().filter(|b| b.0 == now) {
+                b.2 = y;
+            }
+            continue;
+        }
+        bands.push((now, y, y));
+        if bands.len() == 5 {
+            break;
+        }
+    }
+    assert_eq!(bands.len(), 5, "rows found: {bands:?}");
+    let ys = bands.iter().map(|b| b.1 + 6.0).collect();
+    let order = bands.into_iter().map(|b| b.0).collect();
+    (tab, ys, order)
+}
+
+#[test]
+fn shift_click_selects_a_range_and_ctrl_click_adds_to_it() {
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (tab, ys, order) = folder_of_five(&mut h, dir.path());
+    assert_eq!(order.len(), 5, "{order:?}");
+    let selected = |h: &Harness| h.app.file_pane(tab).unwrap().selected_names();
+    let row = |i: usize| ys[i];
+    let names = |rows: &[usize]| {
+        let mut v: Vec<String> = rows.iter().map(|&i| order[i].clone()).collect();
+        v.sort();
+        v
+    };
+
+    h.click_with(700.0, row(1), Modifiers::NONE);
+    assert_eq!(selected(&h), names(&[1]));
+
+    h.click_with(700.0, row(3), Modifiers::SHIFT);
+    assert_eq!(selected(&h), names(&[1, 2, 3]), "Shift+click should select the range");
+
+    h.click_with(700.0, row(0), Modifiers::COMMAND);
+    assert_eq!(selected(&h), names(&[0, 1, 2, 3]), "Ctrl+click should add a file");
+
+    h.click_with(700.0, row(2), Modifiers::COMMAND);
+    assert_eq!(selected(&h), names(&[0, 1, 3]), "Ctrl+click on a selected file should drop it");
+}
+
+
+#[test]
+fn the_corner_card_can_be_moved_and_resized() {
+    use ownssh::ui::transfers::{Direction, Hub};
+    let mut h = Harness::new();
+    let toast = |h: &Harness| h.ctx.memory(|m| m.area_rect(egui::Id::new("transfer-toasts"))).expect("the card");
+    let hub = Hub::of(&h.ctx);
+    for name in ["one.tar", "two.tar", "three.tar"] {
+        hub.begin(424242, None, Direction::Down, name.into(), None);
+    }
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let start = toast(&h);
+
+    // Dragged by its body to the middle of the window
+    let from = start.center();
+    h.drag((from.x, from.y), (from.x - 500.0, from.y - 300.0));
+    h.frame(vec![]);
+    let moved = toast(&h);
+    assert!((moved.center().x - (from.x - 500.0)).abs() < 20.0, "{start:?} -> {moved:?}");
+    assert!((moved.center().y - (from.y - 300.0)).abs() < 20.0, "{start:?} -> {moved:?}");
+
+    // The grip in its top-left corner makes it wider
+    let grip = moved.left_top() + egui::vec2(6.0, 6.0);
+    h.drag((grip.x, grip.y), (grip.x - 120.0, grip.y));
+    h.frame(vec![]);
+    let wider = toast(&h);
+    assert!(wider.width() > moved.width() + 100.0, "{moved:?} -> {wider:?}");
+    assert!((wider.right() - moved.right()).abs() < 2.0, "the right edge stays put: {moved:?} -> {wider:?}");
+}
