@@ -1,5 +1,5 @@
-//! Colours, fonts and the small vector glyphs — the look of the Electron build
-//! (a Tokyo-Night-like dark theme), expressed as egui styling.
+//! Colours, sizes, fonts and the small vector glyphs. The values are written down
+//! with their reasons in DESIGN.md; change both together.
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Pos2, Rect, Stroke, StrokeKind, Vec2,
@@ -7,22 +7,54 @@ use eframe::egui::{
 };
 use std::sync::Arc;
 
-pub const BG: Color32 = Color32::from_rgb(0x16, 0x17, 0x1f);
-pub const BG2: Color32 = Color32::from_rgb(0x12, 0x13, 0x1a);
-pub const BG3: Color32 = Color32::from_rgb(0x1c, 0x1e, 0x2b);
-pub const SURFACE: Color32 = Color32::from_rgb(0x22, 0x26, 0x3a);
-pub const SURFACE2: Color32 = Color32::from_rgb(0x2a, 0x2f, 0x47);
-pub const BORDER: Color32 = Color32::from_rgb(0x2a, 0x2f, 0x45);
-pub const TEXT: Color32 = Color32::from_rgb(0xc8, 0xd3, 0xf5);
-pub const TEXT_MID: Color32 = Color32::from_rgb(0x8b, 0x93, 0xb8);
-pub const TEXT_DIM: Color32 = Color32::from_rgb(0x5b, 0x64, 0x88);
-pub const ACCENT: Color32 = Color32::from_rgb(0x7a, 0xa2, 0xf7);
-pub const ACCENT_HI: Color32 = Color32::from_rgb(0xa3, 0xc0, 0xff);
-pub const GREEN: Color32 = Color32::from_rgb(0x9e, 0xce, 0x6a);
-pub const RED: Color32 = Color32::from_rgb(0xf7, 0x76, 0x8e);
-pub const YELLOW: Color32 = Color32::from_rgb(0xe0, 0xaf, 0x68);
-pub const CYAN: Color32 = Color32::from_rgb(0x7d, 0xcf, 0xff);
-pub const TERM_BG: Color32 = Color32::from_rgb(0x0d, 0x0d, 0x12);
+// Surfaces: one neutral graphite ramp, darkest at the edges of the window
+/// Panes: file lists, empty panes, the active tab.
+pub const BG: Color32 = Color32::from_rgb(0x14, 0x14, 0x15);
+/// The sidebar, tab bars and the inside of text fields.
+pub const BG2: Color32 = Color32::from_rgb(0x0f, 0x0f, 0x10);
+/// What floats: dialogs, menus, transfer cards.
+pub const BG3: Color32 = Color32::from_rgb(0x1b, 0x1b, 0x1d);
+/// Raised: buttons, the current row.
+pub const SURFACE: Color32 = Color32::from_rgb(0x25, 0x25, 0x27);
+pub const SURFACE2: Color32 = Color32::from_rgb(0x30, 0x30, 0x33);
+/// Hairlines.
+pub const BORDER: Color32 = Color32::from_rgb(0x29, 0x29, 0x2b);
+
+// Text: three roles
+pub const TEXT: Color32 = Color32::from_rgb(0xed, 0xed, 0xed);
+pub const TEXT_MID: Color32 = Color32::from_rgb(0xae, 0xae, 0xb3);
+pub const TEXT_DIM: Color32 = Color32::from_rgb(0x8c, 0x8c, 0x92);
+
+/// The aqua of a fibre patch cord: what is selected, active or under way.
+pub const ACCENT: Color32 = Color32::from_rgb(0x5c, 0xc8, 0xbe);
+pub const ACCENT_HI: Color32 = Color32::from_rgb(0x9a, 0xe3, 0xdb);
+pub const ON_ACCENT: Color32 = Color32::from_rgb(0x0d, 0x1f, 0x1d);
+
+// These only ever mean something: done, failed, look out. The green leans to
+// yellow to stay apart from the accent.
+pub const GREEN: Color32 = Color32::from_rgb(0x9b, 0xc2, 0x6b);
+pub const RED: Color32 = Color32::from_rgb(0xe8, 0x71, 0x71);
+pub const YELLOW: Color32 = Color32::from_rgb(0xd9, 0xab, 0x57);
+pub const TERM_BG: Color32 = Color32::from_rgb(0x0c, 0x0c, 0x0d);
+
+// Text sizes: these four and no others
+/// Sizes, dates, addresses, captions.
+pub const FONT_META: f32 = 12.0;
+/// Everything else.
+pub const FONT_BODY: f32 = 13.0;
+/// Dialog titles.
+pub const FONT_TITLE: f32 = 16.0;
+/// The six-digit code.
+pub const FONT_CODE: f32 = 40.0;
+
+// Corners
+/// Tags, bars, small marks.
+pub const R_SMALL: CornerRadius = CornerRadius::same(4);
+/// Buttons, fields, rows.
+pub const R_CONTROL: CornerRadius = CornerRadius::same(6);
+/// Menus and cards, whose 4px padding leaves a control's 6 inside.
+pub const R_CARD: CornerRadius = CornerRadius::same(10);
+pub const R_WINDOW: CornerRadius = CornerRadius::same(12);
 
 pub const SERVER_COLORS: [&str; 7] = ["#7aa2f7", "#bb9af7", "#9ece6a", "#e0af68", "#7dcfff", "#f7768e", "#ff9e64"];
 
@@ -58,15 +90,15 @@ pub fn apply(ctx: &egui::Context) {
     v.code_bg_color = BG2;
     v.override_text_color = Some(TEXT);
     v.hyperlink_color = ACCENT;
-    v.selection.bg_fill = with_alpha(ACCENT, 90);
+    v.selection.bg_fill = with_alpha(ACCENT, 56);
     v.selection.stroke = Stroke::new(1.0, ACCENT_HI);
     v.window_stroke = Stroke::new(1.0, BORDER);
-    v.window_corner_radius = CornerRadius::same(12);
-    v.menu_corner_radius = CornerRadius::same(8);
+    v.window_corner_radius = R_WINDOW;
+    v.menu_corner_radius = R_CARD;
     v.window_shadow = egui::epaint::Shadow { offset: [0, 12], blur: 36, spread: 0, color: Color32::from_black_alpha(140) };
     v.popup_shadow = egui::epaint::Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(110) };
 
-    let radius = CornerRadius::same(5);
+    let radius = R_CONTROL;
     for (w, fill) in [
         (&mut v.widgets.noninteractive, BG3),
         (&mut v.widgets.inactive, SURFACE),
@@ -80,16 +112,34 @@ pub fn apply(ctx: &egui::Context) {
         w.bg_stroke = Stroke::new(1.0, BORDER);
         w.fg_stroke = Stroke::new(1.0, TEXT);
     }
+    // Checkboxes and radio buttons are small: on a dialog they need a lighter fill
+    // than a button does to be seen while they are off
+    v.widgets.inactive.bg_fill = Color32::from_rgb(0x48, 0x48, 0x4c);
+    v.widgets.hovered.bg_fill = Color32::from_rgb(0x58, 0x58, 0x5d);
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_MID);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
-    v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_HI);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, SURFACE2);
+    v.widgets.active.bg_stroke = Stroke::new(1.0, TEXT_DIM);
+    // Nothing grows under the pointer: the surface steps up, that is all
+    for w in [&mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+        w.expansion = 0.0;
+    }
     ctx.set_visuals(v);
 
     ctx.global_style_mut(|style| {
-        style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-        style.spacing.button_padding = Vec2::new(10.0, 5.0);
-        style.spacing.interact_size.y = 26.0;
+        style.spacing.item_spacing = Vec2::new(8.0, 4.0);
+        style.spacing.button_padding = Vec2::new(12.0, 5.0);
+        style.spacing.interact_size.y = 28.0;
+        style.spacing.menu_margin = egui::Margin::same(4);
+        use egui::{FontId, TextStyle};
+        style.text_styles = [
+            (TextStyle::Small, FontId::proportional(FONT_META)),
+            (TextStyle::Body, FontId::proportional(FONT_BODY)),
+            (TextStyle::Button, FontId::proportional(FONT_BODY)),
+            (TextStyle::Heading, FontId::proportional(FONT_TITLE)),
+            (TextStyle::Monospace, FontId::monospace(FONT_META)),
+        ]
+        .into();
         style.spacing.scroll.bar_width = 8.0;
         style.spacing.scroll.floating = true;
     });
@@ -212,13 +262,6 @@ pub fn paint_glyph(painter: &egui::Painter, rect: Rect, icon: &str, color: Color
     }
 }
 
-/// A server's badge: its glyph on a tinted rounded square.
-pub fn paint_server_badge(painter: &egui::Painter, rect: Rect, icon: &str, color: Color32) {
-    painter.rect_filled(rect, CornerRadius::same((rect.width() * 0.26) as u8), with_alpha(color, 38));
-    painter.rect_stroke(rect, CornerRadius::same((rect.width() * 0.26) as u8), Stroke::new(1.0, with_alpha(color, 90)), StrokeKind::Inside);
-    paint_glyph(painter, rect.shrink(rect.width() * 0.2), icon, color);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,6 +304,9 @@ pub enum Icon {
     Swap,
     Terminal,
     Gear,
+    Pin,
+    Up,
+    Down,
 }
 
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -336,6 +382,20 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             line(&[(2.5, 13.5), (3.0, 10.4), (11.0, 2.4), (13.6, 5.0), (5.6, 13.0), (2.5, 13.5)]);
             line(&[(9.4, 4.0), (12.0, 6.6)]);
         }
+        Icon::Pin => {
+            // A push pin, leaning: head, collar, needle
+            line(&[(9.0, 1.8), (14.2, 7.0)]);
+            line(&[(10.2, 3.0), (7.4, 6.2), (4.6, 6.6), (9.4, 11.4), (9.8, 8.6), (13.0, 5.8)]);
+            line(&[(7.0, 9.0), (2.2, 13.8)]);
+        }
+        Icon::Up => {
+            line(&[(8.0, 13.0), (8.0, 3.0)]);
+            line(&[(3.8, 7.2), (8.0, 3.0), (12.2, 7.2)]);
+        }
+        Icon::Down => {
+            line(&[(8.0, 3.0), (8.0, 13.0)]);
+            line(&[(3.8, 8.8), (8.0, 13.0), (12.2, 8.8)]);
+        }
         Icon::Check => line(&[(3.0, 8.5), (6.5, 12.0), (13.0, 4.5)]),
         Icon::Warn => {
             line(&[(8.0, 2.0), (14.5, 13.5), (1.5, 13.5), (8.0, 2.0)]);
@@ -372,12 +432,12 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tip: &str) -> egui::Response {
 
 pub fn icon_button_ex(ui: &mut egui::Ui, icon: Icon, tip: &str, enabled: bool, color: Color32) -> egui::Response {
     let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), sense);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), sense);
     if enabled && resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(5), SURFACE2);
+        ui.painter().rect_filled(rect, R_CONTROL, SURFACE);
     }
     let tint = if !enabled {
-        with_alpha(color, 70)
+        with_alpha(TEXT_DIM, 90)
     } else if resp.hovered() {
         TEXT
     } else {

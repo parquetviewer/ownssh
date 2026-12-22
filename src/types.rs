@@ -85,6 +85,9 @@ pub struct ServerConfig {
     pub created_at: i64,
     #[serde(default)]
     pub updated_at: i64,
+    /// Always connect to this server directly, even while the proxy is running.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_proxy: bool,
 }
 
 impl ServerConfig {

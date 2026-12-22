@@ -107,7 +107,7 @@ fn client_config() -> Arc<client::Config> {
 /// Connects a fresh client, through the local proxy when one is running.
 /// Fails if the proxy, the handshake or auth fails.
 pub async fn connect(server: &ServerConfig, hosts: Arc<KnownHosts>) -> Result<Connection, SshError> {
-    let route = proxy::open_route(&server.host, server.port)
+    let route = proxy::open_route(&server.host, server.port, server.no_proxy)
         .await
         .map_err(|e| SshError { kind: ErrorKind::Other, message: format!("{e:#}"), proxy: Some(proxy::label()) })?;
     let via = route.proxy.clone();

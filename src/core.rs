@@ -4,6 +4,7 @@
 use crate::events::{Notifier, UiEvent};
 use crate::file_watcher::FileWatcher;
 use crate::known_hosts::KnownHosts;
+use crate::lan_pair::{self, PairReport};
 use crate::sftp::SftpPool;
 use crate::sync;
 use crate::types::SyncResult;
@@ -118,6 +119,29 @@ impl Core {
             // sync_now has logged the outcome
             let _ = this.sync_now().await;
         });
+    }
+
+    /// Shows a code and pairs with the device that types it (see `lan_pair`).
+    /// Takes the sync turn only while the lists are being exchanged.
+    pub async fn lan_host(&self, host: lan_pair::Host, status: &lan_pair::HostStatus) -> Result<PairReport> {
+        let result = host.serve(&self.vault, &self.sync_gate, status).await;
+        self.after_lan_pair(&result);
+        result
+    }
+
+    /// Pairs with the device that shows `code` at `target`.
+    pub async fn lan_join(&self, target: &str, code: &str) -> Result<PairReport> {
+        let result = lan_pair::join(target, code, &self.vault, &self.sync_gate).await;
+        self.after_lan_pair(&result);
+        result
+    }
+
+    fn after_lan_pair(&self, result: &Result<PairReport>) {
+        if let Err(e) = result {
+            crate::log_warn!("[lan] pairing did not finish: {e:#}");
+        }
+        // Also after a failure: one that broke off halfway may have merged already
+        self.events.send(UiEvent::ServersChanged);
     }
 
     pub fn shutdown(&self) {

@@ -35,7 +35,10 @@ impl Harness {
             events,
             ..Default::default()
         };
-        input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.0);
+        let root = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        root.native_pixels_per_point = Some(1.0);
+        // Where the window sits on the screen, for drags that leave it
+        root.inner_rect = Some(Rect::from_min_size(Pos2::new(100.0, 100.0), egui::vec2(1280.0, 800.0)));
         let app = &mut self.app;
         let mut out = self.ctx.run_ui(input, |ui| app.draw(ui));
         out.textures_delta.clear();
@@ -215,7 +218,8 @@ impl Harness {
             hovered_files: vec![egui::HoveredFile { path: Some("C:/tmp/a.txt".into()), ..Default::default() }],
             ..Default::default()
         };
-        input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.0);
+        let root = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        root.native_pixels_per_point = Some(1.0);
         let app = &mut self.app;
         let mut out = self.ctx.run_ui(input, |ui| app.draw(ui));
         out.textures_delta.clear();
@@ -376,4 +380,100 @@ fn the_corner_card_can_be_moved_and_resized() {
     let wider = toast(&h);
     assert!(wider.width() > moved.width() + 100.0, "{moved:?} -> {wider:?}");
     assert!((wider.right() - moved.right()).abs() < 2.0, "the right edge stays put: {moved:?} -> {wider:?}");
+}
+
+#[test]
+fn a_tab_pulled_out_of_the_window_gets_one_of_its_own_at_once() {
+    let mut h = Harness::new();
+    let (p1, _p2, t1, t2) = two_panes(&mut h);
+    let tab = (237.0 + 180.0 + 60.0, 16.0);
+    h.mv(tab.0, tab.1);
+    h.button(tab.0, tab.1, true);
+    for i in 1..=8 {
+        h.mv(tab.0 - (tab.0 + 80.0) * i as f32 / 8.0, 16.0 + 30.0 * i as f32);
+    }
+    h.mv(-80.0, 300.0);
+    h.frame(vec![]);
+    // Still held, and already in a window of its own
+    let windows = h.app.window_layouts();
+    assert_eq!(windows.len(), 1, "a window as soon as the tab leaves");
+    assert_eq!(windows[0].root.tabs().iter().map(|t| t.id).collect::<Vec<_>>(), [t2]);
+    let left: Vec<_> = h.app.layout().leaf(p1).unwrap().tabs.iter().map(|t| t.id).collect();
+    assert_eq!(left, [t1]);
+    assert!(h.app.file_pane(t2).is_some(), "its content went with it");
+
+    // Let go out there: it stays
+    h.button(-80.0, 300.0, false);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert_eq!(h.app.window_layouts().len(), 1);
+
+    // Let go inside the window, nowhere in particular: nothing tears off
+    h.drag((237.0 + 60.0, 16.0), (600.0, 500.0));
+    h.frame(vec![]);
+    assert_eq!(h.app.window_layouts().len(), 1);
+    assert_eq!(h.app.layout().leaf(p1).unwrap().tabs.len(), 1);
+}
+
+#[test]
+fn a_tab_pulled_out_and_brought_back_returns() {
+    let mut h = Harness::new();
+    let (p1, _p2, _t1, t2) = two_panes(&mut h);
+    let tab = (237.0 + 180.0 + 60.0, 16.0);
+    h.mv(tab.0, tab.1);
+    h.button(tab.0, tab.1, true);
+    for x in [300.0, 100.0, -40.0, -80.0] {
+        h.mv(x, 200.0);
+    }
+    h.frame(vec![]);
+    assert_eq!(h.app.window_layouts().len(), 1);
+    // Back over the window it came from, then let go
+    for x in [100.0, 300.0, 500.0] {
+        h.mv(x, 300.0);
+    }
+    h.button(500.0, 300.0, false);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert_eq!(h.app.window_layouts().len(), 0, "the new window closes");
+    assert!(h.app.layout().root.tabs().iter().any(|t| t.id == t2), "the tab is back");
+    let _ = p1;
+}
+
+#[test]
+fn open_in_a_new_window_moves_the_tab_out() {
+    let mut h = Harness::new();
+    let (_p1, _p2, t1, t2) = two_panes(&mut h);
+    h.app.open_in_window(t2);
+    h.frame(vec![]);
+    let windows = h.app.window_layouts();
+    assert_eq!(windows.len(), 1, "a window of its own");
+    assert_eq!(windows[0].root.tabs().iter().map(|t| t.id).collect::<Vec<_>>(), [t2]);
+    let main: Vec<u64> = h.app.layout().root.tabs().iter().map(|t| t.id).collect();
+    assert!(main.contains(&t1) && !main.contains(&t2), "and gone from the main one");
+}
+
+#[test]
+fn dragging_the_transfer_card_over_a_terminal_selects_nothing() {
+    let mut h = Harness::new();
+    let ctx = h.ctx.clone();
+    h.app.load_demo(&ctx);
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let tab = h.app.layout().root.tabs().iter().find(|t| !t.server_id.is_empty()).expect("the demo terminal").id;
+    let toast = |h: &Harness| h.ctx.memory(|m| m.area_rect(egui::Id::new("transfer-toasts"))).expect("the card");
+
+    // Put the card over the terminal, then drag it about there
+    let from = toast(&h).center();
+    h.drag((from.x, from.y), (450.0, 250.0));
+    h.frame(vec![]);
+    let over = toast(&h).center();
+    assert!((over.x - 450.0).abs() < 60.0, "the card is over the terminal: {over:?}");
+    h.drag((over.x, over.y), (over.x - 60.0, over.y - 90.0));
+    h.drag((over.x - 60.0, over.y - 90.0), (over.x + 40.0, over.y + 60.0));
+    assert_eq!(h.app.terminal_selection(tab), None);
+
+    // The terminal itself still selects
+    h.drag((250.0, 50.0), (420.0, 70.0));
+    assert!(h.app.terminal_selection(tab).is_some(), "dragging over the text selects it");
 }

@@ -19,7 +19,7 @@ impl TabKind {
         match self {
             TabKind::Terminal => "SSH",
             TabKind::Sftp => "SFTP",
-            TabKind::Local => "LOCAL",
+            TabKind::Local => "Local",
         }
     }
 }
@@ -152,10 +152,14 @@ impl Node {
     }
 }
 
+/// Ids are unique across every layout in the process — each window has its own,
+/// and tabs move between them keeping their id, which is what their content is
+/// keyed by.
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub struct Layout {
     pub root: Node,
     pub active_pane: Id,
-    next_id: Id,
 }
 
 impl Default for Layout {
@@ -166,17 +170,55 @@ impl Default for Layout {
 
 impl Layout {
     pub fn new() -> Layout {
-        let mut layout = Layout { root: Node::Leaf(Leaf { id: 0, tabs: vec![], active: None }), active_pane: 0, next_id: 1 };
+        let mut layout = Layout { root: Node::Leaf(Leaf { id: 0, tabs: vec![], active: None }), active_pane: 0 };
         let leaf = layout.new_leaf();
         layout.active_pane = leaf.id;
         layout.root = Node::Leaf(leaf);
         layout
     }
 
+    /// A layout of one pane holding `tab` — a tab dragged out into a window of its own.
+    pub fn with_tab(tab: Tab) -> Layout {
+        let mut layout = Layout::new();
+        let pane = layout.active_pane;
+        layout.insert_tab(pane, tab, None);
+        layout
+    }
+
     fn uid(&mut self) -> Id {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
+        NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The pane holding the tab.
+    pub fn pane_of(&self, tab: Id) -> Option<Id> {
+        self.root.leaves().into_iter().find(|l| l.tabs.iter().any(|t| t.id == tab)).map(|l| l.id)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.root.leaves().iter().all(|l| l.tabs.is_empty())
+    }
+
+    /// Takes a tab out, to go to another layout. Its pane stays, even if empty.
+    pub fn take_tab(&mut self, tab: Id) -> Option<Tab> {
+        let pane = self.pane_of(tab)?;
+        let leaf = self.root.leaf_mut(pane)?;
+        let idx = leaf.tabs.iter().position(|t| t.id == tab)?;
+        let taken = leaf.tabs.remove(idx);
+        if leaf.active == Some(tab) {
+            leaf.active = leaf.tabs.get(idx).or_else(|| idx.checked_sub(1).and_then(|i| leaf.tabs.get(i))).map(|t| t.id);
+        }
+        Some(taken)
+    }
+
+    /// Puts a tab from another layout into a pane, at `index` or at the end, and
+    /// shows it.
+    pub fn insert_tab(&mut self, pane: Id, tab: Tab, index: Option<usize>) {
+        let Some(leaf) = self.root.leaf_mut(pane) else { return };
+        let id = tab.id;
+        let at = index.unwrap_or(leaf.tabs.len()).min(leaf.tabs.len());
+        leaf.tabs.insert(at, tab);
+        leaf.active = Some(id);
+        self.active_pane = pane;
     }
 
     fn new_leaf(&mut self) -> Leaf {
@@ -190,6 +232,11 @@ impl Layout {
             TabSpec::Sftp(server_id) => Tab { id, kind: TabKind::Sftp, server_id, local_path: None },
             TabSpec::Local(path) => Tab { id, kind: TabKind::Local, server_id: String::new(), local_path: path },
         }
+    }
+
+    /// The server of the tab in front in the active pane, if it has one.
+    pub fn active_server(&self) -> Option<String> {
+        self.active_tab().map(|t| t.server_id.clone()).filter(|id| !id.is_empty())
     }
 
     pub fn leaf(&self, id: Id) -> Option<&Leaf> {

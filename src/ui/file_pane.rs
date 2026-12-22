@@ -3,6 +3,7 @@
 //! server and a folder on this machine.
 
 use super::theme::*;
+use super::widgets::*;
 use super::transfers::{Direction, Hub, Status};
 use crate::core::Core;
 use crate::file_watcher::upload_file_atomic;
@@ -927,9 +928,9 @@ impl FilePane {
         self.toolbar(ui);
         if !self.error.is_empty() {
             ui.horizontal(|ui| {
-                ui.add_space(10.0);
-                ui.label(RichText::new(&self.error).color(RED).size(12.0));
-                if ui.small_button("×").clicked() {
+                ui.add_space(12.0);
+                ui.label(RichText::new(&self.error).color(RED).size(FONT_META));
+                if icon_button(ui, Icon::Close, "Hide").clicked() {
                     self.error.clear();
                 }
             });
@@ -981,27 +982,25 @@ impl FilePane {
         }
 
         let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-        painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha((150.0 * t) as u8));
+        painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha((180.0 * t) as u8));
         let frame = rect.shrink(12.0);
         let accent = with_alpha(ACCENT, (230.0 * t) as u8);
         painter.rect_filled(frame, CornerRadius::ZERO, with_alpha(ACCENT, (18.0 * t) as u8));
-        dashed_rect(&painter, frame, Stroke::new(2.0, accent));
+        dashed_rect(&painter, frame, Stroke::new(1.5, accent));
 
         let c = frame.center() + Vec2::new(0.0, (1.0 - t) * 10.0);
         let badge = Rect::from_center_size(c - Vec2::new(0.0, 34.0), Vec2::splat(56.0));
-        painter.circle_filled(badge.center(), 28.0, with_alpha(ACCENT, (40.0 * t) as u8));
-        painter.circle_stroke(badge.center(), 28.0, Stroke::new(1.5, accent));
         let (icon, title) = match (&pane_drag, self.server()) {
             (Some(d), None) if d.server.is_some() => (Icon::Download, "Drop to download"),
             (_, Some(_)) => (Icon::Upload, "Drop files to upload"),
             _ => (Icon::Copy, "Drop files to copy here"),
         };
-        paint_icon(&painter, badge.shrink(15.0), icon, with_alpha(ACCENT_HI, (255.0 * t) as u8));
+        paint_icon(&painter, badge.shrink(14.0), icon, with_alpha(ACCENT_HI, (255.0 * t) as u8));
         painter.text(
-            c + Vec2::new(0.0, 14.0),
+            c + Vec2::new(0.0, 4.0),
             Align2::CENTER_CENTER,
             title,
-            FontId::proportional(17.0),
+            FontId::proportional(FONT_TITLE),
             with_alpha(TEXT, (255.0 * t) as u8),
         );
         let place = match self.server() {
@@ -1009,10 +1008,10 @@ impl FilePane {
             None => self.current.clone().unwrap_or_default(),
         };
         painter.text(
-            c + Vec2::new(0.0, 38.0),
+            c + Vec2::new(0.0, 28.0),
             Align2::CENTER_CENTER,
             place,
-            FontId::monospace(12.0),
+            FontId::monospace(FONT_META),
             with_alpha(TEXT_MID, (255.0 * t) as u8),
         );
     }
@@ -1026,11 +1025,11 @@ impl FilePane {
         let mut upload = None;
         let mut dismiss = None;
         for (i, n) in self.notices.iter().enumerate() {
-            egui::Frame::new().fill(with_alpha(YELLOW, 28)).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+            egui::Frame::new().fill(BG3).inner_margin(egui::Margin::symmetric(12, 4)).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{} was changed locally", base_name(&n.remote_path))).color(YELLOW));
+                    ui.label(RichText::new(format!("{} was changed locally", base_name(&n.remote_path))).color(TEXT));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Dismiss").clicked() {
+                        if ui.button("Dismiss").clicked() {
                             dismiss = Some(i);
                         }
                         let label = if n.uploading { "Uploading…" } else { "Upload changes" };
@@ -1052,11 +1051,11 @@ impl FilePane {
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         let remote = !self.is_local();
-        egui::Frame::new().fill(BG3).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
+        egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let can_up = self.current.as_deref().and_then(|c| self.fs.parent(c)).is_some();
-                if ui.add_enabled(can_up, egui::Button::new("↑")).on_hover_text("Parent folder").clicked() {
+                if icon_button_ex(ui, Icon::Up, "Parent folder", can_up, TEXT_MID).clicked() && can_up {
                     if let Some(up) = self.current.as_deref().and_then(|c| self.fs.parent(c)) {
                         self.load_dir(up);
                     }
@@ -1078,10 +1077,10 @@ impl FilePane {
                     });
                 }
 
-                let buttons_w = if remote { 4.0 * 30.0 } else { 2.0 * 30.0 + 4.0 };
+                let buttons_w = if remote { 4.0 * 32.0 } else { 2.0 * 32.0 };
                 let edit = ui.add_sized(
-                    [(ui.available_width() - buttons_w).max(80.0), 24.0],
-                    egui::TextEdit::singleline(&mut self.path_input).font(FontId::monospace(12.0)),
+                    [(ui.available_width() - buttons_w).max(80.0), 28.0],
+                    egui::TextEdit::singleline(&mut self.path_input).font(FontId::monospace(FONT_META)).vertical_align(Align::Center),
                 );
                 if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     let p = self.path_input.trim().to_string();
@@ -1102,7 +1101,7 @@ impl FilePane {
                         self.upload_button();
                     }
                 }
-                if icon_button_ex(ui, Icon::Trash, "Delete selection", !self.selected.is_empty(), RED).clicked() {
+                if icon_button_ex(ui, Icon::Trash, "Delete selection", !self.selected.is_empty(), TEXT_MID).clicked() {
                     self.pending_delete = Some(self.selected.iter().cloned().collect());
                 }
             });
@@ -1137,21 +1136,27 @@ impl FilePane {
     fn table(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let sorted = self.sorted();
         let row_h = 24.0;
-        let name_w = (rect.width() - 220.0).max(120.0);
+        let name_w = (rect.width() - 232.0).max(120.0);
 
         // Header
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            for (label, col, width) in [("Name", SortCol::Name, name_w), ("Size", SortCol::Size, 80.0), ("Modified", SortCol::Mtime, 140.0)] {
-                let arrow = if self.sort.0 == col { if self.sort.1 { " ▲" } else { " ▼" } } else { "" };
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
-                ui.painter().text(
-                    r.left_center() + Vec2::new(10.0, 0.0),
-                    Align2::LEFT_CENTER,
-                    format!("{}{arrow}", label.to_uppercase()),
-                    FontId::proportional(10.5),
-                    if self.sort.0 == col { ACCENT } else { TEXT_DIM },
-                );
+            for (label, col, width) in [("Name", SortCol::Name, name_w), ("Size", SortCol::Size, 80.0), ("Modified", SortCol::Mtime, 152.0)] {
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
+                let sorted_by = self.sort.0 == col;
+                let color = if sorted_by || resp.hovered() { TEXT } else { TEXT_DIM };
+                // Over its column: sizes line up on the right, so does their heading
+                let (at, align) = if col == SortCol::Size {
+                    (r.right_center() - Vec2::new(10.0, 0.0), Align2::RIGHT_CENTER)
+                } else {
+                    (r.left_center() + Vec2::new(12.0, 0.0), Align2::LEFT_CENTER)
+                };
+                let text = ui.painter().text(at, align, label, FontId::proportional(FONT_META), color);
+                if sorted_by {
+                    let x = if col == SortCol::Size { text.left() - 10.0 } else { text.right() + 10.0 };
+                    let arrow = Rect::from_center_size(Pos2::new(x, r.center().y), Vec2::splat(10.0));
+                    paint_icon(ui.painter(), arrow, if self.sort.1 { Icon::Up } else { Icon::Down }, TEXT_MID);
+                }
                 if resp.clicked() {
                     self.sort = if self.sort.0 == col { (col, !self.sort.1) } else { (col, true) };
                 }
@@ -1179,26 +1184,31 @@ impl FilePane {
             ui.vertical_centered(|ui| ui.spinner());
         }
 
-        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, row_h, sorted.len(), |ui, range| {
+        // Rows touch: a run of selected files is one band, not stripes with gaps
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let pitch = row_h + 4.0;
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, pitch, sorted.len(), |ui, range| {
             for idx in range {
                 let entry = &sorted[idx];
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(rect.width(), row_h), Sense::click_and_drag());
+                let (band, resp) = ui.allocate_exact_size(Vec2::new(rect.width(), pitch), Sense::click_and_drag());
+                // What is drawn in the row keeps to its middle; the band takes clicks and colour
+                let r = band.shrink2(Vec2::new(0.0, 2.0));
                 let selected = self.selected.contains(&entry.name);
                 let hover_drop = entry.is_dir
                     && resp.dnd_hover_payload::<PaneDrag>().is_some_and(|d| d.origin != self.uid || self.current.as_deref() != Some(&d.origin_dir));
                 self.drop_row_hovered |= hover_drop;
                 if selected {
-                    ui.painter().rect_filled(r, CornerRadius::ZERO, with_alpha(ACCENT, 46));
+                    ui.painter().rect_filled(band, CornerRadius::ZERO, with_alpha(ACCENT, 36));
                 } else if hover_drop {
-                    ui.painter().rect_filled(r, CornerRadius::ZERO, with_alpha(GREEN, 40));
+                    ui.painter().rect_filled(band, CornerRadius::ZERO, with_alpha(ACCENT, 72));
                 } else if resp.hovered() {
-                    ui.painter().rect_filled(r, CornerRadius::ZERO, with_alpha(SURFACE, 120));
+                    ui.painter().rect_filled(band, CornerRadius::ZERO, BG3);
                 }
 
-                paint_entry_icon(ui.painter(), Rect::from_min_size(r.min + Vec2::new(10.0, 5.0), Vec2::splat(14.0)), entry.is_dir);
+                paint_entry_icon(ui.painter(), Rect::from_min_size(r.min + Vec2::new(12.0, 5.0), Vec2::splat(14.0)), entry.is_dir);
 
                 let renaming = self.rename.as_ref().is_some_and(|(n, _)| n == &entry.name);
-                let name_rect = Rect::from_min_size(r.min + Vec2::new(32.0, 0.0), Vec2::new(name_w - 36.0, row_h));
+                let name_rect = Rect::from_min_size(r.min + Vec2::new(36.0, 0.0), Vec2::new(name_w - 40.0, row_h));
                 if renaming {
                     let (_, text) = self.rename.as_mut().unwrap();
                     let edit = ui.put(name_rect.shrink2(Vec2::new(0.0, 2.0)), egui::TextEdit::singleline(text));
@@ -1209,8 +1219,8 @@ impl FilePane {
                         cancel_rename = true;
                     }
                 } else {
-                    let color = if entry.is_dir { ACCENT_HI } else { TEXT };
-                    let galley = ui.painter().layout_no_wrap(entry.name.clone(), FontId::proportional(13.0), color);
+                    let color = TEXT;
+                    let galley = ui.painter().layout_no_wrap(entry.name.clone(), FontId::proportional(FONT_BODY), color);
                     let clip = ui.painter().with_clip_rect(name_rect);
                     clip.galley(Pos2::new(name_rect.left(), r.center().y - galley.size().y / 2.0), galley, color);
                 }
@@ -1219,15 +1229,15 @@ impl FilePane {
                         Pos2::new(r.left() + name_w + 80.0 - 10.0, r.center().y),
                         Align2::RIGHT_CENTER,
                         format_size(entry.size),
-                        FontId::proportional(12.0),
+                        FontId::monospace(FONT_META),
                         TEXT_MID,
                     );
                 }
                 ui.painter().text(
-                    Pos2::new(r.left() + name_w + 80.0 + 10.0, r.center().y),
+                    Pos2::new(r.left() + name_w + 80.0 + 12.0, r.center().y),
                     Align2::LEFT_CENTER,
                     format_date(entry.mtime),
-                    FontId::proportional(12.0),
+                    FontId::monospace(FONT_META),
                     TEXT_DIM,
                 );
 
@@ -1402,20 +1412,20 @@ impl FilePane {
         } else {
             "done".to_string()
         };
-        let title = p.text(Pos2::new(head.left() + 26.0, head.center().y), Align2::LEFT_CENTER, format!("Transfers ({})", rows.len()), FontId::proportional(12.0), TEXT);
+        let title = p.text(Pos2::new(head.left() + 26.0, head.center().y), Align2::LEFT_CENTER, format!("Transfers {}", rows.len()), FontId::proportional(FONT_META), TEXT);
         p.text(
             Pos2::new(title.right() + 8.0, head.center().y),
             Align2::LEFT_CENTER,
             summary,
-            FontId::proportional(11.5),
-            if failed > 0 && running.is_empty() { RED } else { ACCENT },
+            FontId::proportional(FONT_META),
+            if failed > 0 && running.is_empty() { RED } else { TEXT_DIM },
         );
         // Finished rows can be cleared in one go (the button sits over the header,
         // so a click on it does not also fold the list)
         let finished: Vec<u64> = rows.iter().filter(|t| t.status != Status::Running).map(|t| t.id).collect();
         if !finished.is_empty() {
             let r = Rect::from_min_size(Pos2::new(head.right() - 58.0, head.top() + 3.0), Vec2::new(50.0, TRANSFER_HEAD_H - 6.0));
-            if ui.put(r, egui::Button::new(RichText::new("Clear").size(11.0)).small()).on_hover_text("Hide finished transfers").clicked() {
+            if ui.put(r, egui::Button::new(RichText::new("Clear").size(FONT_META)).small()).on_hover_text("Hide finished transfers").clicked() {
                 hide.extend(finished);
             }
         }
@@ -1453,9 +1463,9 @@ impl FilePane {
             (Status::Error, _) => (Icon::Warn, RED),
             (Status::Done, _) => (Icon::Check, GREEN),
             (Status::Skipped, _) => (Icon::Check, TEXT_DIM),
-            (_, Direction::Up) => (Icon::Upload, ACCENT),
-            (_, Direction::Down) => (Icon::Download, CYAN),
-            (_, Direction::Across) => (Icon::Swap, YELLOW),
+            (_, Direction::Up) => (Icon::Upload, TEXT_MID),
+            (_, Direction::Down) => (Icon::Download, TEXT_MID),
+            (_, Direction::Across) => (Icon::Swap, TEXT_MID),
         };
         let left = r.left() + 32.0;
         let line1 = r.top() + 11.0;
@@ -1467,7 +1477,9 @@ impl FilePane {
         let mut dismissed = false;
         if t.status != Status::Running || stalled {
             let b = Rect::from_min_size(Pos2::new(right - 18.0, line1 - 9.0), Vec2::splat(18.0));
-            dismissed = ui.put(b, egui::Button::new("×").small()).on_hover_text("Hide").clicked();
+            let x = ui.interact(b, ui.id().with(("hide", t.id)), Sense::click());
+            paint_icon(ui.painter(), b.shrink(4.0), Icon::Close, if x.hovered() { TEXT } else { TEXT_DIM });
+            dismissed = x.on_hover_text("Hide").clicked();
             right -= 24.0;
         }
         let side = match t.status {
@@ -1488,13 +1500,13 @@ impl FilePane {
         let side_w = if side.is_empty() {
             0.0
         } else {
-            p.text(Pos2::new(right, line1), Align2::RIGHT_CENTER, side, FontId::proportional(11.0), if t.status == Status::Error { RED } else { TEXT_DIM })
+            p.text(Pos2::new(right, line1), Align2::RIGHT_CENTER, side, FontId::proportional(FONT_META), if t.status == Status::Error { RED } else { TEXT_DIM })
                 .width()
         };
         let name_clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(left, r.top()), Pos2::new(right - side_w - 10.0, r.bottom())).intersect(ui.clip_rect()));
-        let name = name_clip.text(Pos2::new(left, line1), Align2::LEFT_CENTER, &t.label, FontId::proportional(12.5), TEXT);
+        let name = name_clip.text(Pos2::new(left, line1), Align2::LEFT_CENTER, &t.label, FontId::proportional(FONT_BODY), TEXT);
         if let Some(d) = &t.detail {
-            name_clip.text(Pos2::new(name.right() + 8.0, line1), Align2::LEFT_CENTER, d, FontId::proportional(11.0), TEXT_DIM);
+            name_clip.text(Pos2::new(name.right() + 8.0, line1), Align2::LEFT_CENTER, d, FontId::proportional(FONT_META), TEXT_DIM);
         }
 
         // The bar, then one line under it
@@ -1508,14 +1520,10 @@ impl FilePane {
             Status::Error => (0.0, t.error.clone().unwrap_or_default(), RED),
             _ => (1.0, String::new(), TEXT_DIM),
         };
-        p.rect_filled(bar, CornerRadius::same(2), SURFACE);
-        if fill > 0.0 {
-            let done = Rect::from_min_max(bar.min, Pos2::new(bar.left() + bar.width() * fill.clamp(0.0, 1.0), bar.bottom()));
-            p.rect_filled(done, CornerRadius::same(2), if t.status == Status::Running { ACCENT } else { with_alpha(GREEN, 140) });
-        }
+        paint_bar(p, bar, fill, if t.status == Status::Running { ACCENT } else { TEXT_DIM });
         if !below.is_empty() {
             let clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(left, r.top()), Pos2::new(r.right() - 10.0, r.bottom())).intersect(ui.clip_rect()));
-            clip.text(Pos2::new(left, r.top() + 35.0), Align2::LEFT_CENTER, below, FontId::proportional(11.0), below_color);
+            clip.text(Pos2::new(left, r.top() + 35.0), Align2::LEFT_CENTER, below, FontId::proportional(FONT_META), below_color);
         }
         dismissed
     }
@@ -1524,13 +1532,7 @@ impl FilePane {
         // Delete confirmation
         if let Some(names) = self.pending_delete.clone() {
             let mut answer = None;
-            egui::Window::new("Delete")
-                .id(egui::Id::new(("delete", self.uid)))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.set_min_width(340.0);
+            Dialog::new("Delete", 340.0).id(egui::Id::new(("delete", self.uid))).show(ctx, |ui| {
                     ui.label(format!("Delete {} item{}?", names.len(), if names.len() == 1 { "" } else { "s" }));
                     for n in names.iter().take(6) {
                         ui.label(RichText::new(n).monospace().color(TEXT_MID));
@@ -1538,14 +1540,14 @@ impl FilePane {
                     if names.len() > 6 {
                         ui.label(RichText::new(format!("…and {} more", names.len() - 6)).color(TEXT_DIM));
                     }
-                    ui.label(RichText::new("Folders are deleted with everything inside. This cannot be undone.").color(TEXT_DIM).size(11.0));
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
+                    ui.label(RichText::new("Folders are deleted with everything inside. This cannot be undone.").color(TEXT_DIM).size(FONT_META));
+                    ui.add_space(16.0);
+                    footer(ui, |ui| {
+                        if ui.add(danger("Delete")).clicked() {
+                            answer = Some(true);
+                        }
                         if ui.button("Cancel").clicked() {
                             answer = Some(false);
-                        }
-                        if ui.add(egui::Button::new(RichText::new("Delete").color(Color32::WHITE)).fill(RED.gamma_multiply(0.7))).clicked() {
-                            answer = Some(true);
                         }
                     });
                 });
@@ -1564,13 +1566,7 @@ impl FilePane {
             let mut choice = None;
             {
                 let prompt = &self.conflicts[0];
-                egui::Window::new("Already there")
-                    .id(egui::Id::new(("conflict", self.uid)))
-                    .collapsible(false)
-                    .resizable(false)
-                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                    .show(ctx, |ui| {
-                        ui.set_min_width(360.0);
+                Dialog::new("Already there", 380.0).id(egui::Id::new(("conflict", self.uid))).show(ctx, |ui| {
                         ui.label(format!("{} of {} items are already in that folder", prompt.conflicting.len(), prompt.total));
                         for n in prompt.conflicting.iter().take(6) {
                             ui.label(RichText::new(n).monospace().color(TEXT_MID));
@@ -1578,7 +1574,7 @@ impl FilePane {
                         if prompt.conflicting.len() > 6 {
                             ui.label(RichText::new(format!("…and {} more", prompt.conflicting.len() - 6)).color(TEXT_DIM));
                         }
-                        ui.add_space(6.0);
+                        ui.add_space(16.0);
                         ui.horizontal_wrapped(|ui| {
                             if ui.add_enabled(prompt.keep_both, egui::Button::new("Keep both")).clicked() {
                                 choice = Some(Choice::Policy(ConflictPolicy::KeepBoth));
@@ -1606,10 +1602,10 @@ impl FilePane {
             if drag.origin == self.uid {
                 let text = if drag.targets.len() == 1 { base_name(&drag.targets[0].path) } else { format!("{} items", drag.targets.len()) };
                 let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("drag-label")));
-                let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), TEXT);
+                let galley = painter.layout_no_wrap(text, FontId::proportional(FONT_META), TEXT);
                 let r = Rect::from_min_size(pos + Vec2::new(14.0, 14.0), galley.size() + Vec2::new(16.0, 8.0));
-                painter.rect_filled(r, CornerRadius::same(6), SURFACE2);
-                painter.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0, ACCENT), StrokeKind::Inside);
+                painter.rect_filled(r, R_CONTROL, SURFACE);
+                painter.rect_stroke(r, R_CONTROL, Stroke::new(1.0, SURFACE2), StrokeKind::Inside);
                 painter.galley(r.min + Vec2::new(8.0, 4.0), galley, TEXT);
             }
         }
@@ -1628,15 +1624,15 @@ fn dashed_rect(painter: &egui::Painter, r: Rect, stroke: Stroke) {
 fn paint_entry_icon(painter: &egui::Painter, r: Rect, is_dir: bool) {
     if is_dir {
         let body = Rect::from_min_max(r.min + Vec2::new(0.0, r.height() * 0.25), r.max);
-        painter.rect_filled(body, CornerRadius::same(2), YELLOW);
+        painter.rect_filled(body, CornerRadius::same(2), TEXT_MID);
         painter.rect_filled(
             Rect::from_min_size(r.min, Vec2::new(r.width() * 0.45, r.height() * 0.3)),
             CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 },
-            YELLOW.gamma_multiply(0.8),
+            TEXT_MID,
         );
     } else {
         let page = Rect::from_min_max(r.min + Vec2::new(r.width() * 0.15, 0.0), r.max - Vec2::new(r.width() * 0.15, 0.0));
-        painter.rect_stroke(page, CornerRadius::same(2), Stroke::new(1.3, TEXT_MID), StrokeKind::Inside);
+        painter.rect_stroke(page, CornerRadius::same(2), Stroke::new(1.2, TEXT_DIM), StrokeKind::Inside);
         for i in 0..3 {
             let y = page.top() + page.height() * (0.35 + i as f32 * 0.2);
             painter.line_segment([Pos2::new(page.left() + 2.5, y), Pos2::new(page.right() - 2.5, y)], Stroke::new(1.0, TEXT_DIM));

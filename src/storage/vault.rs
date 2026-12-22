@@ -22,7 +22,8 @@ use crate::key_backup::KeyFile;
 use crate::pairing::{PairingPayload, encode_pairing};
 use crate::{log_error, log_info, log_warn};
 use crate::sync_model::{
-    LocalSecrets, Records, Secrets, records_from_servers, to_servers, tombstone_record, upsert_record,
+    LocalSecrets, Records, Secrets, TOMBSTONE_TTL_MS, count_differences, gc_tombstones, merge_records,
+    records_from_servers, to_servers, tombstone_record, upsert_record,
 };
 use crate::types::{DeviceIdentity, ServerConfig, SyncState, now_ms};
 use anyhow::{Context, Result, anyhow, bail};
@@ -72,7 +73,16 @@ impl OsKeyStore {
 
 impl KeyStore for OsKeyStore {
     fn load(&self) -> Result<Option<Key>> {
-        match self.entry()?.get_secret() {
+        // On macOS this can wait on a "wants to use your keychain" prompt — after an
+        // update with a new signature, say — and nothing else runs until it is answered
+        let started = std::time::Instant::now();
+        crate::log_info!("[vault] reading the root key from the OS credential store");
+        let read = self.entry()?.get_secret();
+        let took = started.elapsed();
+        if took > std::time::Duration::from_secs(2) {
+            crate::log_warn!("[vault] the OS credential store took {} s to answer — it probably asked for permission", took.as_secs());
+        }
+        match read {
             Ok(bytes) => {
                 let key: Key = bytes
                     .try_into()
@@ -584,6 +594,20 @@ impl Vault {
         log_info!("[vault] root key taken over from a paired device; {servers} servers re-sealed under it");
         self.set_locked(&mut g, existing)?; // re-seal under the adopted key
         Ok(AdoptResult { servers, replaced_key: true })
+    }
+
+    /// Folds another device's list into this one — the merge a sync cycle does,
+    /// for a list that arrived some other way. Returns how many records changed here.
+    pub fn merge_peer_records(&self, incoming: &Records) -> Result<usize> {
+        let mut g = self.inner.lock().unwrap();
+        let mut data = self.vault_locked(&mut g)?;
+        let merged = gc_tombstones(&merge_records(&[&data.records, incoming]), now_ms(), TOMBSTONE_TTL_MS);
+        let changed = count_differences(&data.records, &merged);
+        if merged != data.records {
+            data.records = merged;
+            self.set_locked(&mut g, data)?;
+        }
+        Ok(changed)
     }
 
     // --- Sync state ---

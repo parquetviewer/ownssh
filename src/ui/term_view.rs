@@ -272,6 +272,11 @@ impl TerminalView {
     }
 
     /// Replaces the server config (an edit took effect) without dropping a live session.
+    /// The text selected with the mouse, if any.
+    pub fn selected_text(&self) -> Option<String> {
+        self.session.as_ref()?.term.lock().unwrap().selection_to_string().filter(|s| !s.is_empty())
+    }
+
     pub fn set_server(&mut self, server: ServerConfig) {
         self.server = server;
     }
@@ -450,8 +455,7 @@ impl TerminalView {
                     }
                 }
                 Event::PointerButton { pos, button, pressed, modifiers } => {
-                    let inside = area.contains(pos);
-                    if pressed && !inside {
+                    if pressed && !press_is_ours(response, pos) {
                         continue;
                     }
                     let (col, row, side) = mt.cell_at(pos);
@@ -757,7 +761,7 @@ impl TerminalView {
                     ui.spinner();
                     ui.label(egui::RichText::new(format!("Connecting to {}…", self.server.host)).color(TEXT_MID));
                     if let Some(p) = &proxy {
-                        ui.label(egui::RichText::new(format!("via proxy {p}")).color(TEXT_DIM).size(11.0));
+                        ui.label(egui::RichText::new(format!("via proxy {p}")).color(TEXT_DIM).size(FONT_META));
                     }
                 }
                 TermStatus::Closed => {
@@ -770,13 +774,13 @@ impl TerminalView {
                 TermStatus::Failed { message, auth, host_key } => {
                     ui.add_space(30.0);
                     ui.label(egui::RichText::new(if *host_key { "Host key not trusted" } else if *auth { "Authentication failed" } else { "Connection failed" }).color(RED).strong());
-                    ui.label(egui::RichText::new(message).color(TEXT_MID).size(12.0));
+                    ui.label(egui::RichText::new(message).color(TEXT_MID).size(FONT_META));
                     if let Some(p) = &proxy {
-                        ui.label(egui::RichText::new(format!("via proxy {p}")).color(TEXT_DIM).size(11.0));
+                        ui.label(egui::RichText::new(format!("via proxy {p}")).color(TEXT_DIM).size(FONT_META));
                     }
                     ui.add_space(8.0);
                     if *auth {
-                        ui.label(egui::RichText::new("Try a password:").color(TEXT_DIM).size(11.0));
+                        ui.label(egui::RichText::new("Try a password:").color(TEXT_DIM).size(FONT_META));
                         let edit = ui.add(egui::TextEdit::singleline(&mut self.password).password(true).desired_width(220.0));
                         let go = ui.button("Retry with password").clicked()
                             || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
@@ -797,12 +801,57 @@ impl TerminalView {
     }
 }
 
+/// Whether a button pressed at `pos` is the terminal's to act on. Being inside
+/// its rectangle is not enough: the events are read raw, so a press on something
+/// drawn over the terminal — a transfer card, a menu, a dialog — arrives here
+/// too, and dragging that thing would select the text underneath.
+fn press_is_ours(response: &egui::Response, pos: Pos2) -> bool {
+    response.rect.contains(pos) && response.contains_pointer()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn none() -> Modifiers {
         Modifiers::NONE
+    }
+
+    /// A terminal filling the window with a card over part of it, put on screen
+    /// the way the transfer cards are: would a press at `at` be the terminal's?
+    fn press_reaches_the_terminal(at: Pos2) -> bool {
+        let ctx = egui::Context::default();
+        let mut ours = false;
+        // The first frame only lays things out; hits are tested against it afterwards
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                events: vec![Event::PointerMoved(at)],
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let response = ui.interact(ui.max_rect(), ui.id().with("terminal"), Sense::click_and_drag());
+                egui::Area::new(egui::Id::new("card"))
+                    .current_pos(Pos2::new(500.0, 400.0))
+                    .movable(true)
+                    .order(egui::Order::Foreground)
+                    .show(ui.ctx(), |ui| {
+                        ui.allocate_space(Vec2::new(200.0, 100.0));
+                    });
+                ours = press_is_ours(&response, at);
+            });
+            out.textures_delta.clear();
+        }
+        ours
+    }
+
+    #[test]
+    fn a_press_on_a_card_over_the_terminal_is_not_the_terminals() {
+        assert!(press_reaches_the_terminal(Pos2::new(100.0, 100.0)));
+        // On the card: dragging it must not select the text underneath
+        assert!(!press_reaches_the_terminal(Pos2::new(600.0, 450.0)));
+        // Right beside it the terminal is itself again
+        assert!(press_reaches_the_terminal(Pos2::new(480.0, 450.0)));
     }
 
     #[test]

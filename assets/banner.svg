@@ -1,173 +1,69 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 440" width="1200" height="440" role="img" aria-label="OwnSSH — a dark SSH and SFTP client window with a server sidebar, a terminal pane and an SFTP file pane side by side">
-  <defs>
-    <linearGradient id="glow" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#7aa2f7" stop-opacity="0.18"/>
-      <stop offset="55%" stop-color="#bb9af7" stop-opacity="0.06"/>
-      <stop offset="100%" stop-color="#16171f" stop-opacity="0"/>
-    </linearGradient>
-    <linearGradient id="accentBar" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#7aa2f7"/>
-      <stop offset="100%" stop-color="#bb9af7"/>
-    </linearGradient>
-    <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#a9b8ff"/>
-      <stop offset="100%" stop-color="#c4a6ff"/>
-    </linearGradient>
-    <filter id="drop" x="-20%" y="-20%" width="140%" height="150%">
-      <feDropShadow dx="0" dy="18" stdDeviation="26" flood-color="#000000" flood-opacity="0.55"/>
-    </filter>
-    <clipPath id="win"><rect x="40" y="52" width="1120" height="352" rx="14"/></clipPath>
-  </defs>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 440" width="1200" height="440" role="img" aria-label="OwnSSH: a dark SSH and SFTP client window with a server sidebar, a terminal pane and an SFTP file pane side by side">
+  <defs><clipPath id="win"><rect x="40" y="44" width="1120" height="352" rx="12"/></clipPath></defs>
+  <rect width="1200" height="440" fill="#1b1b1d"/>
+  <g clip-path="url(#win)" font-family="Segoe UI, system-ui, sans-serif" font-size="13">
+    <rect x="40" y="44" width="1120" height="352" fill="#141415"/>
 
-  <rect width="1200" height="440" fill="#0f1018"/>
-  <rect width="1200" height="440" fill="url(#glow)"/>
+    <!-- sidebar -->
+    <rect x="40" y="44" width="236" height="352" fill="#0f0f10"/>
+    <rect x="52" y="56" width="24" height="24" rx="6" fill="#5cc8be"/>
+    <path d="M58.5 63.5l5 4.5-5 4.5M65 72.5h4.5" fill="none" stroke="#0d1f1d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="84" y="73" fill="#ededed">OwnSSH</text>
+    <rect x="52.5" y="92.5" width="211" height="27" rx="6" fill="#0f0f10" stroke="#29292b"/>
+    <text x="64" y="110.5" fill="#8c8c92">Search</text>
+    <rect x="44" y="132" width="228" height="40" rx="6" fill="#252527"/>
+    <path d="M54.5 146h3l2.5 2.5V158h-8V148.5z" fill="#7aa2f7"/><circle cx="56" cy="149.75" r="1.4" fill="#0f0f10"/><path d="M72 146h12v5h-12zM72 153h12v5h-12z" fill="none" stroke="#aeaeb3" stroke-width="1.2"/><text x="96" y="148" fill="#ededed">web-01</text><text x="96" y="165" fill="#8c8c92" font-size="12">root@10.0.0.14</text>
+    <path d="M54.5 190h3l2.5 2.5V202h-8V192.5z" fill="#9ece6a"/><circle cx="56" cy="193.75" r="1.4" fill="#0f0f10"/><path d="M72 190h12v5h-12zM72 197h12v5h-12z" fill="none" stroke="#aeaeb3" stroke-width="1.2"/><text x="96" y="192" fill="#ededed">db-primary</text><text x="96" y="209" fill="#8c8c92" font-size="12">deploy@10.0.0.31</text>
+    <path d="M54.5 234h3l2.5 2.5V246h-8V236.5z" fill="#e0af68"/><circle cx="56" cy="237.75" r="1.4" fill="#0f0f10"/><path d="M72 234h12v5h-12zM72 241h12v5h-12z" fill="none" stroke="#aeaeb3" stroke-width="1.2"/><text x="96" y="236" fill="#ededed">build-box</text><text x="96" y="253" fill="#8c8c92" font-size="12">ci@build.lan</text>
+    <path d="M54.5 278h3l2.5 2.5V290h-8V280.5z" fill="#bb9af7"/><circle cx="56" cy="281.75" r="1.4" fill="#0f0f10"/><path d="M72 278h12v5h-12zM72 285h12v5h-12z" fill="none" stroke="#aeaeb3" stroke-width="1.2"/><text x="96" y="280" fill="#ededed">vault-host</text><text x="96" y="297" fill="#8c8c92" font-size="12">sync@nas.lan</text>
+    <path d="M276.5 44v352" stroke="#29292b"/>
 
-  <!-- window -->
-  <g filter="url(#drop)">
-    <rect x="40" y="52" width="1120" height="352" rx="14" fill="#16171f"/>
+    <!-- terminal pane -->
+    <rect x="277" y="44" width="452" height="352" fill="#0c0c0d"/>
+    <rect x="277" y="44" width="452" height="36" fill="#0f0f10"/>
+    <path d="M277 79.5h452" stroke="#29292b"/>
+    <rect x="277" y="44" width="172" height="36" fill="#0c0c0d"/>
+    <rect x="277" y="44" width="172" height="2" fill="#5cc8be"/>
+    <path d="M449.5 44v36" stroke="#29292b"/>
+    <path d="M291.5 56h3l2.5 2.5V68h-8V58.5z" fill="#7aa2f7"/><circle cx="293" cy="59.75" r="1.4" fill="#0f0f10"/><text x="305" y="66.5" fill="#ededed">web-01</text><text x="419" y="66.5" fill="#8c8c92" font-size="12" text-anchor="end">SSH</text><path d="M429.5 58.5l7 7m0-7l-7 7" stroke="#8c8c92" stroke-width="1.2"/>
+    <g transform="translate(0 -8)" font-family="Cascadia Code, JetBrains Mono, Consolas, monospace" font-size="11" xml:space="preserve">
+      <text x="289" y="118"><tspan fill="#9ece6a">root@web-01</tspan><tspan fill="#5b6488">:</tspan><tspan fill="#7dcfff">~</tspan><tspan fill="#5b6488">$</tspan><tspan fill="#c8d3f5"> systemctl status nginx</tspan></text>
+      <text x="289" y="140"><tspan fill="#9ece6a">●</tspan><tspan fill="#c8d3f5"> nginx.service - A high performance web server</tspan></text>
+      <text x="289" y="158"><tspan fill="#c8d3f5">  Active: </tspan><tspan fill="#9ece6a">active (running)</tspan><tspan fill="#c8d3f5"> since Tue 09:12</tspan></text>
+      <text x="289" y="176"><tspan fill="#c8d3f5">  Memory: 24.8M   Tasks: 5</tspan></text>
+      <text x="289" y="206"><tspan fill="#9ece6a">root@web-01</tspan><tspan fill="#5b6488">:</tspan><tspan fill="#7dcfff">~</tspan><tspan fill="#5b6488">$</tspan><tspan fill="#c8d3f5"> tail -f /var/log/app.log</tspan></text>
+      <text x="289" y="228"><tspan fill="#5b6488">09:41:02 </tspan><tspan fill="#7dcfff">INFO </tspan><tspan fill="#c8d3f5">worker 3 accepted 128 conns</tspan></text>
+      <text x="289" y="246"><tspan fill="#5b6488">09:41:07 </tspan><tspan fill="#7dcfff">INFO </tspan><tspan fill="#c8d3f5">cache warm, 4.2k keys</tspan></text>
+      <text x="289" y="264"><tspan fill="#5b6488">09:41:19 </tspan><tspan fill="#e0af68">WARN </tspan><tspan fill="#c8d3f5">upstream slow: 812ms</tspan></text>
+      <text x="289" y="282"><tspan fill="#5b6488">09:41:26 </tspan><tspan fill="#7dcfff">INFO </tspan><tspan fill="#c8d3f5">deploy 4f8c2a1 healthy</tspan></text>
+    </g>
+    <path d="M729.5 44v352" stroke="#29292b"/>
+
+    <!-- file pane -->
+    <rect x="730" y="44" width="430" height="36" fill="#0f0f10"/>
+    <path d="M730 79.5h430" stroke="#29292b"/>
+    <rect x="730" y="44" width="172" height="36" fill="#141415"/>
+    <rect x="730" y="44" width="172" height="2" fill="#303033"/>
+    <path d="M902.5 44v36" stroke="#29292b"/>
+    <path d="M744.5 56h3l2.5 2.5V68h-8V58.5z" fill="#7aa2f7"/><circle cx="746" cy="59.75" r="1.4" fill="#0f0f10"/><text x="758" y="66.5" fill="#ededed">web-01</text><text x="872" y="66.5" fill="#8c8c92" font-size="12" text-anchor="end">SFTP</text><path d="M882.5 58.5l7 7m0-7l-7 7" stroke="#8c8c92" stroke-width="1.2"/>
+    <path d="M752 104v-10m-4 4l4-4 4 4" fill="none" stroke="#aeaeb3" stroke-width="1.4"/>
+    <rect x="770.5" y="85.5" width="377" height="27" rx="6" fill="#0f0f10" stroke="#29292b"/>
+    <text x="782" y="103" fill="#ededed" font-family="Cascadia Code, JetBrains Mono, Consolas, monospace" font-size="11">/srv/app/releases</text>
+    <text x="742" y="134" fill="#ededed" font-size="12">Name</text><text x="1012" y="134" fill="#8c8c92" font-size="12" text-anchor="end">Size</text><text x="1034" y="134" fill="#8c8c92" font-size="12">Modified</text>
+    <path d="M730 144.5h430" stroke="#29292b"/>
+    <rect x="730" y="145" width="430" height="28" fill="#5cc8be" fill-opacity="0.14"/>
+    <path d="M742 153.5h5l1.6 1.8h7.4v8.7h-14z" fill="#aeaeb3"/><text x="766" y="163.5" fill="#ededed">2026-08-24_a91f</text><text x="1034" y="163" fill="#8c8c92" font-family="Cascadia Code, JetBrains Mono, Consolas, monospace" font-size="11">2026-08-24 17:46</text>
+    <path d="M742 181.5h5l1.6 1.8h7.4v8.7h-14z" fill="#aeaeb3"/><text x="766" y="191.5" fill="#ededed">2026-08-19_7d02</text><text x="1034" y="191" fill="#8c8c92" font-family="Cascadia Code, JetBrains Mono, Consolas, monospace" font-size="11">2026-08-19 11:03</text>
+    <path d="M743.5 209h11v12h-11zM746 212.5h6M746 215h6M746 217.5h6" fill="none" stroke="#8c8c92"/><text x="766" y="219.5" fill="#ededed">docker-compose.yml</text><text x="1012" y="219" fill="#aeaeb3" font-family="Cascadia Code, JetBrains Mono, Consolas, monospace" font-size="11" text-anchor="end">2.4 KB</text><text x="1034" y="219" fill="#8c8c92" font-family="Cascadia Code, JetBrains Mono, Consolas, monospace" font-size="11">2026-08-24 17:41</text>
+    <path d="M743.5 237h11v12h-11zM746 240.5h6M746 243h6M746 245.5h6" fill="none" stroke="#8c8c92"/><text x="766" y="247.5" fill="#ededed">.env.example</text><text x="1012" y="247" fill="#aeaeb3" font-family="Cascadia Code, JetBrains Mono, Consolas, monospace" font-size="11" text-anchor="end">640 B</text><text x="1034" y="247" fill="#8c8c92" font-family="Cascadia Code, JetBrains Mono, Consolas, monospace" font-size="11">2026-08-11 09:22</text>
+    <path d="M743.5 265h11v12h-11zM746 268.5h6M746 271h6M746 273.5h6" fill="none" stroke="#8c8c92"/><text x="766" y="275.5" fill="#ededed">nginx.conf</text><text x="1012" y="275" fill="#aeaeb3" font-family="Cascadia Code, JetBrains Mono, Consolas, monospace" font-size="11" text-anchor="end">5.1 KB</text><text x="1034" y="275" fill="#8c8c92" font-family="Cascadia Code, JetBrains Mono, Consolas, monospace" font-size="11">2026-08-09 14:55</text>
+
+    <!-- transfer -->
+    <rect x="828.5" y="300.5" width="319" height="83" rx="10" fill="#1b1b1d" stroke="#303033"/>
+    <path d="M846.5 314h3l2.5 2.5V326h-8V316.5z" fill="#7aa2f7"/><circle cx="848" cy="317.75" r="1.4" fill="#0f0f10"/><text x="864" y="324.5" fill="#ededed">web-01</text><text x="1132" y="324.5" fill="#aeaeb3" font-size="12" text-anchor="end">Uploading 63%</text>
+    <path d="M848 354v-9m-3.5 3.5l3.5-3.5 3.5 3.5M843 357h10" fill="none" stroke="#aeaeb3" stroke-width="1.3"/>
+    <text x="864" y="354.5" fill="#ededed">index-4f8c.js</text>
+    <rect x="844" y="366" width="288" height="4" rx="2" fill="#303033"/><rect x="844" y="366" width="181" height="4" rx="2" fill="#5cc8be"/>
   </g>
-  <g clip-path="url(#win)">
-
-    <!-- ── sidebar ── -->
-    <rect x="40" y="52" width="236" height="352" fill="#12131a"/>
-
-    <rect x="60" y="76" width="26" height="26" rx="8" fill="url(#mark)"/>
-    <path d="M67 84 l7 5 -7 5" fill="none" stroke="#16171f" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
-    <rect x="76" y="93.5" width="6.5" height="2.6" rx="1.3" fill="#16171f"/>
-    <text x="96" y="94" font-family="Segoe UI, system-ui, sans-serif" font-size="14" font-weight="600" fill="#c8d3f5">OwnSSH</text>
-
-    <text x="60" y="128" font-family="Segoe UI, system-ui, sans-serif" font-size="9.5" font-weight="600" letter-spacing="1.4" fill="#5b6488">SERVERS</text>
-
-    <!-- server cards -->
-    <g font-family="Segoe UI, system-ui, sans-serif">
-      <rect x="56" y="140" width="204" height="42" rx="8" fill="#22263a" stroke="#7aa2f7" stroke-opacity="0.45"/>
-      <rect x="56" y="140" width="3" height="42" rx="1.5" fill="#7aa2f7"/>
-      <circle cx="78" cy="161" r="9" fill="#7aa2f7" fill-opacity="0.16"/>
-      <circle cx="78" cy="161" r="3.4" fill="#7aa2f7"/>
-      <text x="96" y="158" font-size="12" font-weight="600" fill="#c8d3f5">web-01</text>
-      <text x="96" y="172" font-size="10" font-family="Cascadia Code, Consolas, monospace" fill="#5b6488">root@10.0.0.14</text>
-
-      <rect x="56" y="190" width="204" height="42" rx="8" fill="#1c1e2b"/>
-      <circle cx="78" cy="211" r="9" fill="#9ece6a" fill-opacity="0.16"/>
-      <rect x="74.6" y="207.6" width="6.8" height="6.8" rx="1.6" fill="#9ece6a"/>
-      <text x="96" y="208" font-size="12" font-weight="600" fill="#c8d3f5">db-primary</text>
-      <text x="96" y="222" font-size="10" font-family="Cascadia Code, Consolas, monospace" fill="#5b6488">deploy@10.0.0.31</text>
-
-      <rect x="56" y="240" width="204" height="42" rx="8" fill="#1c1e2b"/>
-      <circle cx="78" cy="261" r="9" fill="#e0af68" fill-opacity="0.16"/>
-      <path d="M78 256.6 l4 7.6 h-8 z" fill="#e0af68"/>
-      <text x="96" y="258" font-size="12" font-weight="600" fill="#c8d3f5">build-box</text>
-      <text x="96" y="272" font-size="10" font-family="Cascadia Code, Consolas, monospace" fill="#5b6488">ci@build.lan</text>
-
-      <rect x="56" y="290" width="204" height="42" rx="8" fill="#1c1e2b"/>
-      <circle cx="78" cy="311" r="9" fill="#bb9af7" fill-opacity="0.16"/>
-      <circle cx="78" cy="311" r="3.4" fill="#bb9af7"/>
-      <text x="96" y="308" font-size="12" font-weight="600" fill="#c8d3f5">vault-host</text>
-      <text x="96" y="322" font-size="10" font-family="Cascadia Code, Consolas, monospace" fill="#5b6488">sync@nas.lan</text>
-
-      <!-- sync status pill -->
-      <rect x="56" y="352" width="204" height="30" rx="8" fill="#22263a"/>
-      <circle cx="74" cy="367" r="3.6" fill="#9ece6a"/>
-      <text x="88" y="371" font-size="10.5" fill="#8b93b8">Synced · 2 devices</text>
-    </g>
-
-    <rect x="276" y="52" width="1" height="352" fill="#2a2f45"/>
-
-    <!-- ── tab bar ── -->
-    <rect x="277" y="52" width="883" height="36" fill="#12131a"/>
-    <rect x="277" y="87" width="883" height="1" fill="#2a2f45"/>
-
-    <g font-family="Segoe UI, system-ui, sans-serif" font-size="11.5">
-      <rect x="292" y="58" width="150" height="26" rx="6" fill="#22263a"/>
-      <rect x="292" y="58" width="150" height="2" rx="1" fill="#7aa2f7"/>
-      <text x="306" y="75" fill="#7dcfff" font-family="Cascadia Code, Consolas, monospace" font-size="10">&gt;_</text>
-      <text x="326" y="75" fill="#c8d3f5">web-01</text>
-      <text x="424" y="75" fill="#5b6488">×</text>
-
-      <rect x="450" y="58" width="150" height="26" rx="6" fill="#1c1e2b"/>
-      <text x="464" y="75" font-size="10">📁</text>
-      <text x="484" y="75" fill="#8b93b8">web-01 · /srv</text>
-      <text x="582" y="75" fill="#5b6488">×</text>
-
-      <text x="616" y="75" fill="#5b6488" font-size="14">+</text>
-    </g>
-
-    <!-- ── terminal pane ── -->
-    <rect x="277" y="88" width="452" height="316" fill="#16171f"/>
-    <g font-family="Cascadia Code, JetBrains Mono, Consolas, monospace" font-size="11">
-      <text x="298" y="118"><tspan fill="#9ece6a">root@web-01</tspan><tspan fill="#5b6488">:</tspan><tspan fill="#7dcfff">~</tspan><tspan fill="#5b6488">$</tspan><tspan fill="#c8d3f5"> systemctl status nginx</tspan></text>
-      <text x="298" y="140" fill="#8b93b8">● nginx.service — A high performance web server</text>
-      <text x="298" y="158"><tspan fill="#5b6488">   Active: </tspan><tspan fill="#9ece6a">active (running)</tspan><tspan fill="#5b6488"> since Tue 09:12</tspan></text>
-      <text x="298" y="176" fill="#5b6488">   Memory: 24.8M   Tasks: 5</text>
-
-      <text x="298" y="206"><tspan fill="#9ece6a">root@web-01</tspan><tspan fill="#5b6488">:</tspan><tspan fill="#7dcfff">~</tspan><tspan fill="#5b6488">$</tspan><tspan fill="#c8d3f5"> tail -f /var/log/app.log</tspan></text>
-      <text x="298" y="228"><tspan fill="#5b6488">09:41:02 </tspan><tspan fill="#7dcfff">INFO </tspan><tspan fill="#8b93b8">worker 3 accepted 128 conns</tspan></text>
-      <text x="298" y="246"><tspan fill="#5b6488">09:41:07 </tspan><tspan fill="#7dcfff">INFO </tspan><tspan fill="#8b93b8">cache warm, 4.2k keys</tspan></text>
-      <text x="298" y="264"><tspan fill="#5b6488">09:41:19 </tspan><tspan fill="#e0af68">WARN </tspan><tspan fill="#8b93b8">upstream slow: 812ms</tspan></text>
-      <text x="298" y="282"><tspan fill="#5b6488">09:41:26 </tspan><tspan fill="#7dcfff">INFO </tspan><tspan fill="#8b93b8">deploy 4f8c2a1 healthy</tspan></text>
-
-      <text x="298" y="312"><tspan fill="#9ece6a">root@web-01</tspan><tspan fill="#5b6488">:</tspan><tspan fill="#7dcfff">~</tspan><tspan fill="#5b6488">$</tspan></text>
-      <rect x="356" y="303" width="7" height="13" fill="#7aa2f7" fill-opacity="0.9"/>
-    </g>
-
-    <!-- split divider -->
-    <rect x="729" y="88" width="1" height="316" fill="#2a2f45"/>
-
-    <!-- ── sftp pane ── -->
-    <rect x="730" y="88" width="430" height="316" fill="#12131a"/>
-
-    <!-- breadcrumb -->
-    <g font-family="Cascadia Code, Consolas, monospace" font-size="10">
-      <rect x="730" y="88" width="430" height="30" fill="#16171f"/>
-      <rect x="730" y="117" width="430" height="1" fill="#2a2f45"/>
-      <text x="750" y="107"><tspan fill="#5b6488">/</tspan><tspan fill="#8b93b8">srv</tspan><tspan fill="#5b6488"> / </tspan><tspan fill="#8b93b8">app</tspan><tspan fill="#5b6488"> / </tspan><tspan fill="#c8d3f5">releases</tspan></text>
-    </g>
-
-    <!-- column head -->
-    <g font-family="Segoe UI, system-ui, sans-serif" font-size="9" letter-spacing="0.8" fill="#5b6488">
-      <text x="774" y="136">NAME</text>
-      <text x="1002" y="136">SIZE</text>
-      <text x="1078" y="136">MODIFIED</text>
-    </g>
-
-    <!-- rows -->
-    <g font-family="Segoe UI, system-ui, sans-serif" font-size="11">
-      <rect x="742" y="144" width="406" height="26" rx="6" fill="#22263a"/>
-      <text x="756" y="161" font-size="10">📁</text>
-      <text x="776" y="161" fill="#c8d3f5">2026-08-24_a91f</text>
-      <text x="1002" y="161" font-family="Cascadia Code, Consolas, monospace" font-size="10" fill="#5b6488">—</text>
-      <text x="1078" y="161" font-family="Cascadia Code, Consolas, monospace" font-size="10" fill="#8b93b8">Aug 24 17:46</text>
-
-      <text x="756" y="189" font-size="10">📁</text>
-      <text x="776" y="189" fill="#c8d3f5">2026-08-19_7d02</text>
-      <text x="1002" y="189" font-family="Cascadia Code, Consolas, monospace" font-size="10" fill="#5b6488">—</text>
-      <text x="1078" y="189" font-family="Cascadia Code, Consolas, monospace" font-size="10" fill="#8b93b8">Aug 19 11:03</text>
-
-      <text x="756" y="217" font-size="10">📄</text>
-      <text x="776" y="217" fill="#8b93b8">docker-compose.yml</text>
-      <text x="1002" y="217" font-family="Cascadia Code, Consolas, monospace" font-size="10" fill="#8b93b8">2.4 KB</text>
-      <text x="1078" y="217" font-family="Cascadia Code, Consolas, monospace" font-size="10" fill="#8b93b8">Aug 24 17:41</text>
-
-      <text x="756" y="245" font-size="10">📄</text>
-      <text x="776" y="245" fill="#8b93b8">.env.example</text>
-      <text x="1002" y="245" font-family="Cascadia Code, Consolas, monospace" font-size="10" fill="#8b93b8">640 B</text>
-      <text x="1078" y="245" font-family="Cascadia Code, Consolas, monospace" font-size="10" fill="#8b93b8">Aug 11 09:22</text>
-
-      <text x="756" y="273" font-size="10">📄</text>
-      <text x="776" y="273" fill="#8b93b8">nginx.conf</text>
-      <text x="1002" y="273" font-family="Cascadia Code, Consolas, monospace" font-size="10" fill="#8b93b8">5.1 KB</text>
-      <text x="1078" y="273" font-family="Cascadia Code, Consolas, monospace" font-size="10" fill="#8b93b8">Aug 09 14:55</text>
-    </g>
-
-    <!-- upload progress -->
-    <rect x="742" y="300" width="406" height="42" rx="8" fill="#1c1e2b" stroke="#2a2f45"/>
-    <g font-family="Segoe UI, system-ui, sans-serif">
-      <text x="758" y="317" font-size="10.5" fill="#c8d3f5">Uploading dist/ · assets/index-4f8c.js</text>
-      <text x="1058" y="317" font-size="10" font-family="Cascadia Code, Consolas, monospace" fill="#8b93b8">18.4 MB left</text>
-      <rect x="758" y="326" width="374" height="4" rx="2" fill="#2a2f45"/>
-      <rect x="758" y="326" width="236" height="4" rx="2" fill="url(#accentBar)"/>
-    </g>
-  </g>
-
-  <rect x="40" y="52" width="1120" height="352" rx="14" fill="none" stroke="#2a2f45"/>
+  <rect x="40.5" y="44.5" width="1119" height="351" rx="11.5" fill="none" stroke="#303033"/>
 </svg>

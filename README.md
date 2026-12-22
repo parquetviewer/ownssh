@@ -9,11 +9,11 @@
 Tabbed terminals and file panes in a splittable layout — with an end-to-end encrypted server list
 that syncs between your machines through a server you already own. No subscription, no cloud, no middleman.
 
-[![License](https://img.shields.io/badge/License-MIT-9ece6a?style=flat-square)](LICENSE)
-![Platform](https://img.shields.io/badge/Windows%20%C2%B7%20macOS-16171f?style=flat-square)
-![Rust](https://img.shields.io/badge/Rust-2024-ff9e64?style=flat-square&logo=rust&logoColor=white)
-![egui](https://img.shields.io/badge/egui-0.37-7aa2f7?style=flat-square)
-![Tokio](https://img.shields.io/badge/Tokio-1-7dcfff?style=flat-square)
+[![License](https://img.shields.io/badge/License-MIT-1b1b1d?style=flat-square)](LICENSE)
+![Platform](https://img.shields.io/badge/Windows%20%C2%B7%20macOS-1b1b1d?style=flat-square)
+![Rust](https://img.shields.io/badge/Rust-2024-5cc8be?style=flat-square&logo=rust&logoColor=white)
+![egui](https://img.shields.io/badge/egui-0.37-5cc8be?style=flat-square)
+![Tokio](https://img.shields.io/badge/Tokio-1-5cc8be?style=flat-square)
 
 **English** · [Deutsch](README.de.md) · [Русский](README.ru.md)
 
@@ -263,21 +263,30 @@ src/
   main.rs                  window, runtime, single-instance lock
   lib.rs                   everything that is not pixels
   core.rs                  one handle: vault, host keys, SFTP pool, file watcher, sync schedule
-  ssh.rs                   the ONLY place an SSH connection is built (proxy, host key, auth)
-  proxy.rs                 SOCKS5 route + proxy settings
-  known_hosts.rs           TOFU host key checks, known_hosts.json, the prompt round trip
-  sftp.rs                  pooled SFTP connections + single operations
-  transfer.rs              recursive transfers: walk the tree, then move it; conflict naming
-  local_fs.rs              the local half of a file pane
-  file_watcher.rs          open a remote file → watch it → push it back
-  terminal.rs              SSH pty session feeding an alacritty_terminal emulator
-  stream_filter.rs         keeps the emulator from wiping the screen on DECCOLM / DECSTR
-  crypto.rs                the encrypted container format (AES-256-GCM, HKDF)
-  vault.rs                 root key, device identity, backup, adopting a foreign key
-  pairing.rs               the pairing-code format
-  sync_model.rs            records, LWW merge, tombstones (pure)
-  sync.rs                  the file exchange loop over SFTP
-  unique_name.rs           the "keep both" naming rule, shared by both sides
+  applog.rs                ownssh.log in the data folder
+  net/
+    ssh.rs                 the ONLY place an SSH connection is built (proxy, host key, auth)
+    proxy.rs               SOCKS5 route + proxy settings
+    known_hosts.rs         TOFU host key checks, known_hosts.json, the prompt round trip
+    sftp.rs                pooled SFTP connections + single operations
+    transfer.rs            recursive transfers: walk the tree, then move it; conflict naming
+  files/
+    local_fs.rs            the local half of a file pane
+    file_watcher.rs        open a remote file → watch it → push it back
+    unique_name.rs         the "keep both" naming rule, shared by both sides
+  terminal/
+    terminal.rs            SSH pty session feeding an alacritty_terminal emulator
+    stream_filter.rs       keeps the emulator from wiping the screen on DECCOLM / DECSTR
+  storage/
+    vault.rs               root key, device identity, backup, adopting a foreign key
+    crypto.rs              the encrypted container format (AES-256-GCM, HKDF)
+    durable.rs             writes that survive a crash or a power cut
+    key_backup.rs          the second copy of the root key
+  devices/
+    lan_pair.rs            "Connect a device": pairing over the local network with a six-digit code
+    pairing.rs             the pairing-code format
+    sync.rs                the file exchange loop over SFTP
+    sync_model.rs          records, LWW merge, tombstones (pure)
   ui/
     app.rs                 window: sidebar, split tree, tab bar, modals
     layout.rs              the pane and tab tree (pure, unit-tested)
@@ -287,6 +296,10 @@ src/
     sidebar.rs             server list / tiles, search
     dialogs.rs             server form, sync, settings, host key prompt
     theme.rs               palette, fonts, drawn icons
+    widgets.rs             dialogs, buttons, progress bars, the server tag (see DESIGN.md)
+    transfers.rs           every transfer of the window, wherever it was started
+    server_order.rs        server list order: pinned, then last opened
+    window_sizes.rs        remembered window sizes
 tests/
   e2e.rs                   real client against an in-process SSH + SFTP server
   ui_drag.rs               the real window driven by synthetic pointer input

@@ -10,11 +10,11 @@ Terminals und Dateipanels in Tabs und teilbaren Layouts — dazu eine Ende-zu-En
 Serverliste, die über einen Server, den Sie ohnehin besitzen, zwischen Ihren Rechnern synchronisiert.
 Kein Abo, keine Cloud, kein Vermittler.
 
-[![Lizenz](https://img.shields.io/badge/License-MIT-9ece6a?style=flat-square)](LICENSE)
-![Plattformen](https://img.shields.io/badge/Windows%20%C2%B7%20macOS-16171f?style=flat-square)
-![Rust](https://img.shields.io/badge/Rust-2024-ff9e64?style=flat-square&logo=rust&logoColor=white)
-![egui](https://img.shields.io/badge/egui-0.37-7aa2f7?style=flat-square)
-![Tokio](https://img.shields.io/badge/Tokio-1-7dcfff?style=flat-square)
+[![Lizenz](https://img.shields.io/badge/License-MIT-1b1b1d?style=flat-square)](LICENSE)
+![Plattformen](https://img.shields.io/badge/Windows%20%C2%B7%20macOS-1b1b1d?style=flat-square)
+![Rust](https://img.shields.io/badge/Rust-2024-5cc8be?style=flat-square&logo=rust&logoColor=white)
+![egui](https://img.shields.io/badge/egui-0.37-5cc8be?style=flat-square)
+![Tokio](https://img.shields.io/badge/Tokio-1-5cc8be?style=flat-square)
 
 [English](README.md) · **Deutsch** · [Русский](README.ru.md)
 
@@ -279,21 +279,30 @@ src/
   main.rs                  Fenster, Laufzeit, Sperre gegen einen zweiten Start
   lib.rs                   alles, was nicht Pixel ist
   core.rs                  ein Zugriffspunkt: Tresor, Hostschlüssel, SFTP-Pool, Dateiwächter, Sync-Takt
-  ssh.rs                   der EINZIGE Ort, an dem eine SSH-Verbindung entsteht (Proxy, Hostschlüssel, Login)
-  proxy.rs                 SOCKS5-Route und Proxy-Einstellungen
-  known_hosts.rs           TOFU-Prüfung der Hostschlüssel, known_hosts.json, die Rückfrage
-  sftp.rs                  gepoolte SFTP-Verbindungen und einzelne Operationen
-  transfer.rs              rekursive Übertragungen: Baum ablaufen, dann bewegen; Namen bei Konflikten
-  local_fs.rs              die lokale Hälfte eines Dateipanels
-  file_watcher.rs          entfernte Datei öffnen → beobachten → zurückschicken
-  terminal.rs              SSH-pty-Sitzung, die einen alacritty_terminal-Emulator speist
-  stream_filter.rs         verhindert, dass der Emulator bei DECCOLM / DECSTR den Bildschirm löscht
-  crypto.rs                das Format des verschlüsselten Containers (AES-256-GCM, HKDF)
-  vault.rs                 Hauptschlüssel, Geräteidentität, Sicherung, Übernahme eines fremden Schlüssels
-  pairing.rs               das Format des Kopplungscodes
-  sync_model.rs            Datensätze, LWW-Merge, Tombstones (rein)
-  sync.rs                  die Austauschschleife über SFTP
-  unique_name.rs           die „Beide behalten“-Namensregel, für beide Seiten gemeinsam
+  applog.rs                ownssh.log im Datenordner
+  net/
+    ssh.rs                 der EINZIGE Ort, an dem eine SSH-Verbindung entsteht (Proxy, Hostschlüssel, Login)
+    proxy.rs               SOCKS5-Route und Proxy-Einstellungen
+    known_hosts.rs         TOFU-Prüfung der Hostschlüssel, known_hosts.json, die Rückfrage
+    sftp.rs                gepoolte SFTP-Verbindungen und einzelne Operationen
+    transfer.rs            rekursive Übertragungen: Baum ablaufen, dann bewegen; Namen bei Konflikten
+  files/
+    local_fs.rs            die lokale Hälfte eines Dateipanels
+    file_watcher.rs        entfernte Datei öffnen → beobachten → zurückschicken
+    unique_name.rs         die „Beide behalten“-Namensregel, für beide Seiten gemeinsam
+  terminal/
+    terminal.rs            SSH-pty-Sitzung, die einen alacritty_terminal-Emulator speist
+    stream_filter.rs       verhindert, dass der Emulator bei DECCOLM / DECSTR den Bildschirm löscht
+  storage/
+    vault.rs               Hauptschlüssel, Geräteidentität, Sicherung, Übernahme eines fremden Schlüssels
+    crypto.rs              das Format des verschlüsselten Containers (AES-256-GCM, HKDF)
+    durable.rs             Schreiben, das Absturz und Stromausfall übersteht
+    key_backup.rs          die zweite Kopie des Hauptschlüssels
+  devices/
+    lan_pair.rs            „Gerät verbinden“: Kopplung im lokalen Netz mit sechsstelligem Code
+    pairing.rs             das Format des Kopplungscodes
+    sync.rs                die Austauschschleife über SFTP
+    sync_model.rs          Datensätze, LWW-Merge, Tombstones (rein)
   ui/
     app.rs                 Fenster: Seitenleiste, Split-Baum, Tabs, Dialoge
     layout.rs              der Baum aus Panels und Tabs (rein, mit Tests)
@@ -303,6 +312,10 @@ src/
     sidebar.rs             Serverliste / Kacheln, Suche
     dialogs.rs             Serverformular, Sync, Einstellungen, Hostschlüssel-Abfrage
     theme.rs               Palette, Schriften, gezeichnete Icons
+    widgets.rs             Dialoge, Knöpfe, Fortschritt, die Servermarke (siehe DESIGN.md)
+    transfers.rs           alle Übertragungen des Fensters, egal wo gestartet
+    server_order.rs        Reihenfolge der Server: angeheftet, dann zuletzt geöffnet
+    window_sizes.rs        gemerkte Fenstergrößen
 tests/
   e2e.rs                   echter Client gegen einen SSH + SFTP-Server im Prozess
   ui_drag.rs               das echte Fenster, gesteuert mit synthetischer Eingabe

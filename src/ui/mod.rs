@@ -7,10 +7,13 @@ pub mod box_draw;
 pub mod dialogs;
 pub mod file_pane;
 pub mod layout;
+pub mod server_order;
 pub mod sidebar;
 pub mod term_view;
 pub mod theme;
 pub mod transfers;
+pub mod widgets;
+pub mod window_sizes;
 
 use crate::core::Core;
 use std::future::Future;
@@ -55,8 +58,25 @@ pub fn pointer_pos(ctx: &eframe::egui::Context) -> Option<eframe::egui::Pos2> {
     ctx.input(|i| i.pointer.latest_pos())
 }
 
+/// Where the pointer is on the screen, in points. On Windows the cursor is asked
+/// for directly: a window being moved under the pointer would otherwise report a
+/// position relative to where it was a moment ago, and chase its own tail.
+pub fn screen_pointer(ctx: &eframe::egui::Context) -> Option<eframe::egui::Pos2> {
+    #[cfg(windows)]
+    if let Some(p) = os_cursor_screen(ctx) {
+        return Some(p);
+    }
+    ctx.input(|i| Some(i.viewport().inner_rect?.min + i.pointer.latest_pos()?.to_vec2()))
+}
+
 #[cfg(windows)]
 fn os_cursor_pos(ctx: &eframe::egui::Context) -> Option<eframe::egui::Pos2> {
+    let inner = ctx.input(|i| i.viewport().inner_rect)?;
+    Some(os_cursor_screen(ctx)? - inner.min.to_vec2())
+}
+
+#[cfg(windows)]
+fn os_cursor_screen(ctx: &eframe::egui::Context) -> Option<eframe::egui::Pos2> {
     #[repr(C)]
     struct Point {
         x: i32,
@@ -66,14 +86,13 @@ fn os_cursor_pos(ctx: &eframe::egui::Context) -> Option<eframe::egui::Pos2> {
     unsafe extern "system" {
         fn GetCursorPos(point: *mut Point) -> i32;
     }
-    let inner = ctx.input(|i| i.viewport().inner_rect)?;
     let mut p = Point { x: 0, y: 0 };
     // SAFETY: GetCursorPos only writes the POINT it is given
     if unsafe { GetCursorPos(&mut p) } == 0 {
         return None;
     }
     let ppp = ctx.pixels_per_point();
-    Some(eframe::egui::Pos2::new(p.x as f32 / ppp, p.y as f32 / ppp) - inner.min.to_vec2())
+    Some(eframe::egui::Pos2::new(p.x as f32 / ppp, p.y as f32 / ppp))
 }
 
 /// `Response::dnd_release_payload`, minus a trap: egui's `take_payload` removes whatever

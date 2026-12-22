@@ -10,11 +10,11 @@
 который синхронизируется между вашими машинами через сервер, который у вас и так есть.
 Ни подписки, ни облака, ни посредника.
 
-[![Лицензия](https://img.shields.io/badge/License-MIT-9ece6a?style=flat-square)](LICENSE)
-![Платформы](https://img.shields.io/badge/Windows%20%C2%B7%20macOS-16171f?style=flat-square)
-![Rust](https://img.shields.io/badge/Rust-2024-ff9e64?style=flat-square&logo=rust&logoColor=white)
-![egui](https://img.shields.io/badge/egui-0.37-7aa2f7?style=flat-square)
-![Tokio](https://img.shields.io/badge/Tokio-1-7dcfff?style=flat-square)
+[![Лицензия](https://img.shields.io/badge/License-MIT-1b1b1d?style=flat-square)](LICENSE)
+![Платформы](https://img.shields.io/badge/Windows%20%C2%B7%20macOS-1b1b1d?style=flat-square)
+![Rust](https://img.shields.io/badge/Rust-2024-5cc8be?style=flat-square&logo=rust&logoColor=white)
+![egui](https://img.shields.io/badge/egui-0.37-5cc8be?style=flat-square)
+![Tokio](https://img.shields.io/badge/Tokio-1-5cc8be?style=flat-square)
 
 [English](README.md) · [Deutsch](README.de.md) · **Русский**
 
@@ -263,21 +263,30 @@ src/
   main.rs                  окно, рантайм, защита от второго запуска
   lib.rs                   всё, что не пиксели
   core.rs                  единый хэндл: хранилище, ключи хостов, пул SFTP, наблюдатель файлов, синхронизация
-  ssh.rs                   ЕДИНСТВЕННОЕ место, где строится SSH-соединение (прокси, ключ хоста, вход)
-  proxy.rs                 маршрут через SOCKS5 и настройки прокси
-  known_hosts.rs           TOFU-проверка ключей хостов, known_hosts.json, запрос пользователю
-  sftp.rs                  пул SFTP и одиночные операции
-  transfer.rs              рекурсивные передачи: обход дерева, затем перенос; имена при конфликтах
-  local_fs.rs              локальная половина файловой панели
-  file_watcher.rs          открыть удалённый файл → следить → отправить обратно
-  terminal.rs              pty-сессия SSH, питающая эмулятор alacritty_terminal
-  stream_filter.rs         не даёт эмулятору стирать экран на DECCOLM / DECSTR
-  crypto.rs                формат зашифрованного контейнера (AES-256-GCM, HKDF)
-  vault.rs                 корневой ключ, идентичность устройства, резервная копия, принятие чужого ключа
-  pairing.rs               формат кода сопряжения
-  sync_model.rs            записи, слияние LWW, надгробия (чистый код)
-  sync.rs                  цикл обмена файлами по SFTP
-  unique_name.rs           правило имён «оставить оба», общее для обеих сторон
+  applog.rs                ownssh.log в папке данных
+  net/
+    ssh.rs                 ЕДИНСТВЕННОЕ место, где строится SSH-соединение (прокси, ключ хоста, вход)
+    proxy.rs               маршрут через SOCKS5 и настройки прокси
+    known_hosts.rs         TOFU-проверка ключей хостов, known_hosts.json, запрос пользователю
+    sftp.rs                пул SFTP и одиночные операции
+    transfer.rs            рекурсивные передачи: обход дерева, затем перенос; имена при конфликтах
+  files/
+    local_fs.rs            локальная половина файловой панели
+    file_watcher.rs        открыть удалённый файл → следить → отправить обратно
+    unique_name.rs         правило имён «оставить оба», общее для обеих сторон
+  terminal/
+    terminal.rs            pty-сессия SSH, питающая эмулятор alacritty_terminal
+    stream_filter.rs       не даёт эмулятору стирать экран на DECCOLM / DECSTR
+  storage/
+    vault.rs               корневой ключ, идентичность устройства, резервная копия, принятие чужого ключа
+    crypto.rs              формат зашифрованного контейнера (AES-256-GCM, HKDF)
+    durable.rs             запись, которая переживает сбой и отключение питания
+    key_backup.rs          вторая копия корневого ключа
+  devices/
+    lan_pair.rs            «Подключить устройство»: сопряжение по локальной сети с шестизначным кодом
+    pairing.rs             формат кода сопряжения
+    sync.rs                цикл обмена файлами по SFTP
+    sync_model.rs          записи, слияние LWW, надгробия (чистый код)
   ui/
     app.rs                 окно: боковая панель, дерево разделений, вкладки, модальные окна
     layout.rs              дерево панелей и вкладок (чистый код с тестами)
@@ -287,6 +296,10 @@ src/
     sidebar.rs             список серверов / плитки, поиск
     dialogs.rs             форма сервера, синхронизация, настройки, запрос ключа хоста
     theme.rs               палитра, шрифты, нарисованные иконки
+    widgets.rs             диалоги, кнопки, прогресс, метка сервера (см. DESIGN.md)
+    transfers.rs           все передачи окна, где бы их ни начали
+    server_order.rs        порядок серверов: закреплённые, затем недавно открытые
+    window_sizes.rs        запомненные размеры окон
 tests/
   e2e.rs                   настоящий клиент против SSH + SFTP-сервера в процессе
   ui_drag.rs               настоящее окно, управляемое синтетическим вводом
