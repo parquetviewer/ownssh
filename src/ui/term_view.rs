@@ -3,6 +3,7 @@
 
 use super::box_draw::draw_special;
 use super::theme::*;
+use super::widgets::footer;
 use crate::core::Core;
 use crate::terminal::{SharedTerm, TermStatus, TerminalSession};
 use crate::types::{AuthType, ServerConfig, TerminalSize};
@@ -271,12 +272,12 @@ impl TerminalView {
         view
     }
 
-    /// Replaces the server config (an edit took effect) without dropping a live session.
     /// The text selected with the mouse, if any.
     pub fn selected_text(&self) -> Option<String> {
         self.session.as_ref()?.term.lock().unwrap().selection_to_string().filter(|s| !s.is_empty())
     }
 
+    /// Replaces the server config (an edit took effect) without dropping a live session.
     pub fn set_server(&mut self, server: ServerConfig) {
         self.server = server;
     }
@@ -299,6 +300,13 @@ impl TerminalView {
         let font = FontId::monospace(FONT_SIZE);
         let cell_w = ui.fonts_mut(|f| f.glyph_width(&font, 'M')).max(1.0);
         let cell = Vec2::new(cell_w, (FONT_SIZE * LINE_HEIGHT).round());
+        // A session that ended after printing something says so in a bar below its text
+        let ended = self
+            .session
+            .as_ref()
+            .is_some_and(|s| matches!(s.status(), TermStatus::Closed | TermStatus::Failed { .. }) && s.has_output());
+        let whole = rect;
+        let rect = if ended { rect.with_max_y((rect.bottom() - ENDED_BAR_H).max(rect.top())) } else { rect };
         let inner = rect.shrink2(Vec2::new(PAD, 4.0));
         let cols = (inner.width() / cell.x).floor().max(2.0) as usize;
         let rows = (inner.height() / cell.y).floor().max(2.0) as usize;
@@ -310,7 +318,11 @@ impl TerminalView {
             self.start(size, None);
         }
         let session = self.session.as_ref().unwrap();
-        session.resize(size);
+        if ended {
+            session.resize_ended(size);
+        } else {
+            session.resize(size);
+        }
 
         let status = session.status();
         if response.clicked() || response.drag_started() {
@@ -337,6 +349,7 @@ impl TerminalView {
 
         match status {
             TermStatus::Connected => {}
+            other if ended => self.ended_bar(ui, whole.with_min_y(rect.bottom()), other, size),
             other => self.overlay(ui, rect, other, size),
         }
     }
@@ -749,6 +762,28 @@ impl TerminalView {
         }
     }
 
+    /// Under the text of a session that ended: what happened, and the way back.
+    fn ended_bar(&mut self, ui: &mut egui::Ui, bar: Rect, status: TermStatus, size: TerminalSize) {
+        ui.painter().rect_filled(bar, CornerRadius::ZERO, BG3);
+        ui.painter().hline(bar.x_range(), bar.top() + 0.5, Stroke::new(1.0, BORDER));
+        let mut again = false;
+        ui.scope_builder(UiBuilder::new().max_rect(bar.shrink2(Vec2::new(12.0, 8.0))), |ui| {
+            footer(ui, |ui| {
+                again = ui.button("Reconnect").clicked();
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let text = match &status {
+                        TermStatus::Failed { message, .. } => egui::RichText::new(format!("Connection lost: {message}")).color(RED),
+                        _ => egui::RichText::new("Session closed").color(TEXT_MID),
+                    };
+                    ui.add(egui::Label::new(text).truncate());
+                });
+            });
+        });
+        if again {
+            self.start(size, None);
+        }
+    }
+
     fn overlay(&mut self, ui: &mut egui::Ui, rect: Rect, status: TermStatus, size: TerminalSize) {
         let card = Rect::from_center_size(rect.center(), Vec2::new(380.0_f32.min(rect.width() - 24.0), 0.0));
         let proxy = self.session.as_ref().and_then(|s| s.proxy.lock().unwrap().clone());
@@ -800,6 +835,9 @@ impl TerminalView {
         }
     }
 }
+
+/// The bar under the text of a session that ended.
+const ENDED_BAR_H: f32 = 44.0;
 
 /// Whether a button pressed at `pos` is the terminal's to act on. Being inside
 /// its rectangle is not enough: the events are read raw, so a press on something

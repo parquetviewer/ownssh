@@ -142,6 +142,27 @@ impl TerminalSession {
         let _ = self.tx.send(TermCmd::Resize(size));
     }
 
+    /// The same once the session has ended: nothing reads commands any more, so the
+    /// screen is resized right here. What was last printed stays in view.
+    pub fn resize_ended(&self, size: TerminalSize) {
+        if size.cols < 2 || size.rows < 2 {
+            return;
+        }
+        *self.size.lock().unwrap() = size;
+        let dims = Dims { cols: size.cols as usize, lines: size.rows as usize };
+        let mut term = self.term.lock().unwrap();
+        if term.columns() != dims.cols || term.screen_lines() != dims.lines {
+            term.resize(dims);
+        }
+    }
+
+    /// Whether anything has been printed yet.
+    pub fn has_output(&self) -> bool {
+        let term = self.term.lock().unwrap();
+        let at = term.grid().cursor.point;
+        term.grid().history_size() > 0 || at.line.0 > 0 || at.column.0 > 0
+    }
+
     pub fn status(&self) -> TermStatus {
         self.status.lock().unwrap().clone()
     }
@@ -266,6 +287,11 @@ impl TerminalSession {
         }
     }
 
+    /// Ends a detached session the way a server that hangs up does.
+    pub fn end(&self) {
+        *self.status.lock().unwrap() = TermStatus::Closed;
+    }
+
     /// Writes bytes into the emulator as if the server had sent them.
     pub fn feed(&self, bytes: &[u8]) {
         let mut parser: Processor = Processor::new();
@@ -280,6 +306,20 @@ mod tests {
 
     fn session(cols: u16, rows: u16) -> TerminalSession {
         TerminalSession::detached(TerminalSize { cols, rows }, Arc::new(|| {}))
+    }
+
+    /// The bar of an ended session takes rows from the bottom; the last line printed
+    /// has to move up above it, not vanish under it.
+    #[test]
+    fn an_ended_session_keeps_its_last_line_when_it_gets_shorter() {
+        let s = session(20, 6);
+        assert!(!s.has_output());
+        s.feed(b"1\r\n2\r\n3\r\n4\r\n5\r\nlast");
+        assert!(s.has_output());
+        s.end();
+        s.resize_ended(TerminalSize { cols: 20, rows: 4 });
+        assert_eq!(row_text(&s, 3), "last");
+        assert_eq!(row_text(&s, 0), "3");
     }
 
     fn row_text(s: &TerminalSession, row: i32) -> String {

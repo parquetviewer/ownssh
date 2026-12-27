@@ -178,7 +178,7 @@ while the size of the work is unknown.
 ## Voice & Content Strategy
 
 Sentence case. A label says what the thing is ("Private key file"), a button says
-what it does ("Add server"). Short strings end without a period; paragraphs keep
+what it does ("Create & connect"). Short strings end without a period; paragraphs keep
 theirs. Warnings say what would happen, in plain words.
 
 ## Components

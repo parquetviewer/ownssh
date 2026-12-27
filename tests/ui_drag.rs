@@ -477,3 +477,67 @@ fn dragging_the_transfer_card_over_a_terminal_selects_nothing() {
     h.drag((250.0, 50.0), (420.0, 70.0));
     assert!(h.app.terminal_selection(tab).is_some(), "dragging over the text selects it");
 }
+
+// ---- The form for a new server ----
+
+impl Harness {
+    fn enter(&mut self) {
+        let key = |pressed| Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        self.frame(vec![key(true)]);
+        self.frame(vec![key(false)]);
+    }
+
+    fn type_text(&mut self, text: &str) {
+        self.frame(vec![Event::Text(text.into())]);
+        self.frame(vec![]);
+    }
+}
+
+#[test]
+fn enter_creates_the_server_once_the_form_is_filled_in() {
+    let mut h = Harness::new();
+    h.app.new_server();
+    h.frame(vec![]);
+    h.frame(vec![]);
+
+    // With fields still empty Enter goes to the next one of them
+    h.enter();
+    assert!(h.app.server_form_open());
+    h.type_text("box");
+    h.enter();
+    assert!(h.app.server_form_open() && h.app.servers().is_empty());
+    h.type_text("127.0.0.1");
+    h.enter();
+
+    assert!(!h.app.server_form_open(), "Enter closes the filled in form");
+    let saved: Vec<_> = h.app.servers().iter().map(|s| (s.name.as_str(), s.host.as_str(), s.username.as_str())).collect();
+    assert_eq!(saved, [("box", "127.0.0.1", "root")]);
+    assert!(h.app.layout().root.tabs().is_empty(), "creating alone does not connect");
+}
+
+#[test]
+fn create_and_connect_opens_a_terminal_on_the_new_server() {
+    let mut h = Harness::new();
+    h.app.new_server();
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let button = |h: &Harness| h.ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("create-and-connect"))).expect("the button").center();
+
+    // Nothing to connect to yet
+    let at = button(&h);
+    click(&mut h, at);
+    assert!(h.app.server_form_open());
+
+    h.enter();
+    h.type_text("box");
+    h.enter();
+    h.type_text("127.0.0.1");
+    let at = button(&h);
+    click(&mut h, at);
+    h.frame(vec![]);
+
+    assert!(!h.app.server_form_open());
+    let id = h.app.servers()[0].id.clone();
+    let tabs: Vec<_> = h.app.layout().root.tabs().iter().map(|t| (t.server_id.clone(), t.kind)).collect();
+    assert_eq!(tabs, [(id, ownssh::ui::layout::TabKind::Terminal)]);
+}

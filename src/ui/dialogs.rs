@@ -38,6 +38,8 @@ pub struct ServerForm {
 pub enum FormResult {
     Open,
     Save(ServerConfig),
+    /// Save it, then open a terminal on it.
+    SaveAndConnect(ServerConfig),
     Cancel,
 }
 
@@ -89,16 +91,22 @@ impl ServerForm {
         let mut result = FormResult::Open;
         let editing = self.initial.is_some();
         let dup = self.duplicate(servers).map(|s| s.name.clone());
+        // Enter saves from any text field, or with nothing focused. On a button it
+        // presses that button, and while the proxy question is open it is not an answer.
+        let focused = ctx.memory(|m| m.focused());
+        let typing = focused.is_none_or(|id| egui::TextEdit::load_state(ctx, id).is_some());
+        let enter = typing && !self.confirm_direct && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let (name_id, host_id, user_id) = (egui::Id::new("server-name"), egui::Id::new("server-host"), egui::Id::new("server-user"));
 
         Dialog::new(if editing { "Edit server" } else { "New server" }, 400.0).show(ctx, |ui| {
             field_label(ui, "Name");
-            ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("My server").desired_width(f32::INFINITY));
+            ui.add(egui::TextEdit::singleline(&mut self.name).id(name_id).hint_text("My server").desired_width(f32::INFINITY));
             gap(ui);
 
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     field_label(ui, "Host or IP");
-                    ui.add(egui::TextEdit::singleline(&mut self.host).hint_text("192.168.1.1").desired_width(290.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.host).id(host_id).hint_text("192.168.1.1").desired_width(290.0));
                 });
                 ui.vertical(|ui| {
                     field_label(ui, "Port");
@@ -111,7 +119,7 @@ impl ServerForm {
             gap(ui);
 
             field_label(ui, "Username");
-            ui.add(egui::TextEdit::singleline(&mut self.username).desired_width(f32::INFINITY));
+            ui.add(egui::TextEdit::singleline(&mut self.username).id(user_id).desired_width(f32::INFINITY));
             gap(ui);
 
             field_label(ui, "Start folder (optional)");
@@ -184,9 +192,24 @@ impl ServerForm {
 
             ui.add_space(16.0);
             footer(ui, |ui| {
-                let valid = !self.host.trim().is_empty() && !self.username.trim().is_empty() && !self.name.trim().is_empty();
-                if ui.add_enabled(valid, primary(if editing { "Save" } else { "Add server" })).clicked() {
+                let missing = [(&self.name, name_id), (&self.host, host_id), (&self.username, user_id)]
+                    .into_iter()
+                    .find(|(text, _)| text.trim().is_empty())
+                    .map(|(_, id)| id);
+                let valid = missing.is_none();
+                if ui.add_enabled(valid, primary(if editing { "Save" } else { "Create" })).clicked() || (enter && valid) {
                     result = FormResult::Save(self.build());
+                }
+                if !editing {
+                    let connect = ui.add_enabled(valid, egui::Button::new("Create & connect"));
+                    ui.data_mut(|d| d.insert_temp(egui::Id::new("create-and-connect"), connect.rect));
+                    if connect.clicked() {
+                        result = FormResult::SaveAndConnect(self.build());
+                    }
+                }
+                // Not ready yet: Enter goes to what is still empty instead
+                if let (true, Some(id)) = (enter, missing) {
+                    ui.memory_mut(|m| m.request_focus(id));
                 }
                 if ui.button("Cancel").clicked() {
                     result = FormResult::Cancel;

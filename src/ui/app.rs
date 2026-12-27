@@ -218,7 +218,7 @@ impl OwnSshApp {
     /// Developer preview, `OWNSSH_DEMO=1`: fills the window with sample content so the
     /// look can be checked (and screenshotted) without a server to connect to.
     pub fn load_demo(&mut self, ctx: &egui::Context) {
-        // `OWNSSH_DIALOG=connect|sync|settings|proxy|form|delete` opens that window over the demo
+        // `OWNSSH_DIALOG=connect|sync|settings|proxy|form|delete|closed` opens that window over the demo
         match std::env::var("OWNSSH_DIALOG").as_deref() {
             Ok("connect") => self.sync = Some(SyncSettings::connect_device(&self.core, true)),
             Ok("sync") => self.sync = Some(SyncSettings::new(&self.core)),
@@ -275,6 +275,12 @@ impl OwnSshApp {
         }
         text.push_str("\r\n\x1b[1;32mroot@production\x1b[0m:\x1b[1;34m~\x1b[0m# ");
         session.feed(text.as_bytes());
+        if std::env::var("OWNSSH_DIALOG").as_deref() == Ok("closed") {
+            // Enough of it to fill the screen, down to the bar
+            session.feed((1..60).map(|i| format!("line {i}\r\n")).collect::<String>().as_bytes());
+            session.feed(b"root@production:~# ");
+            session.end();
+        }
 
         let pane = self.layout.active_pane;
         let tab = self.layout.open_tab(pane, TabSpec::Terminal(server.id.clone()));
@@ -1007,7 +1013,7 @@ impl OwnSshApp {
                 SidebarAction::OpenSftp(id) => self.actions.push(Action::OpenServerTab { pane, server_id: id, kind: TabKind::Sftp }),
                 SidebarAction::Edit(id) => self.form = Some(ServerForm::new(self.server(&id))),
                 SidebarAction::Delete(id) => self.confirm_delete = self.server(&id),
-                SidebarAction::NewServer => self.form = Some(ServerForm::new(None)),
+                SidebarAction::NewServer => self.new_server(),
                 SidebarAction::OpenLocal => self.actions.push(Action::OpenLocal { pane, split: None }),
                 SidebarAction::OpenSync => self.sync = Some(SyncSettings::new(&self.core)),
                 SidebarAction::OpenSettings => self.settings = Some(SettingsDialog::new()),
@@ -1019,13 +1025,20 @@ impl OwnSshApp {
 
     fn modals(&mut self, ctx: &egui::Context) {
         if let Some(form) = &mut self.form {
-            match form.show(ctx, &self.servers) {
+            let result = form.show(ctx, &self.servers);
+            let connect = matches!(result, FormResult::SaveAndConnect(_));
+            match result {
                 FormResult::Open => {}
                 FormResult::Cancel => self.form = None,
-                FormResult::Save(server) => {
+                FormResult::Save(server) | FormResult::SaveAndConnect(server) => {
                     self.form = None;
-                    if let Err(e) = self.core.vault.save_server(&server) {
-                        self.startup_error = Some(format!("Could not save the server: {e:#}"));
+                    match self.core.vault.save_server(&server) {
+                        Ok(_) if connect => {
+                            let pane = self.layout.active_pane;
+                            self.actions.push(Action::OpenServerTab { pane, server_id: server.id.clone(), kind: TabKind::Terminal });
+                        }
+                        Ok(_) => {}
+                        Err(e) => self.startup_error = Some(format!("Could not save the server: {e:#}")),
                     }
                     self.reload_servers();
                     self.core.schedule_sync(2000);
@@ -1139,7 +1152,6 @@ impl OwnSshApp {
         &mut self.layout
     }
 
-    /// The file pane shown by a tab, if it is one.
     /// The text selected in the terminal of `tab`, if it is one.
     pub fn terminal_selection(&self, tab: Id) -> Option<String> {
         match self.contents.get(&tab)? {
@@ -1148,6 +1160,7 @@ impl OwnSshApp {
         }
     }
 
+    /// The file pane shown by a tab, if it is one.
     pub fn file_pane(&self, tab: Id) -> Option<&FilePane> {
         match self.contents.get(&tab)? {
             Content::Files(p) => Some(p),
@@ -1157,6 +1170,11 @@ impl OwnSshApp {
 
     pub fn servers(&self) -> &[ServerConfig] {
         &self.servers
+    }
+
+    /// Opens the form for a new server, as "+" does.
+    pub fn new_server(&mut self) {
+        self.form = Some(ServerForm::new(None));
     }
 
     pub fn server_form_open(&self) -> bool {
