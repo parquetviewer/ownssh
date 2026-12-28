@@ -48,6 +48,7 @@ cat > "$BUNDLE/Contents/Info.plist" <<EOF
   <key>CFBundleVersion</key><string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>OwnSSH connects to your other computers and to servers on this network.</string>
 </dict>
 </plist>
 EOF

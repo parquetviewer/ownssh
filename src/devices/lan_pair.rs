@@ -65,6 +65,13 @@ const TRADE_TIMEOUT: Duration = Duration::from_secs(60);
 
 const WRONG_CODE: &str = "The code does not match the one shown on the other device";
 
+/// macOS keeps this app off the local network until it is allowed under Privacy &
+/// Security → Local Network. Connections coming in are not affected, so showing the
+/// code here and typing it on the other device works without the permission.
+#[derive(Debug, thiserror::Error)]
+#[error("macOS does not let OwnSSH connect to other devices on this network")]
+pub struct LocalNetworkBlocked;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairReport {
     pub peer_name: String,
@@ -483,6 +490,30 @@ pub fn local_addresses() -> Vec<Ipv4Addr> {
     addresses
 }
 
+/// EHOSTUNREACH on macOS.
+const NO_ROUTE_TO_HOST: i32 = 65;
+/// A device that is really gone is only reported after the search for it on the
+/// network; a refusal by the system comes at once.
+const REFUSED_AT_ONCE: Duration = Duration::from_millis(500);
+
+/// Whether a failed connection on macOS was the system's doing: "no route" at once,
+/// to an address on a network this device is on.
+fn looks_blocked(os_error: Option<i32>, took: Duration, same_network: bool) -> bool {
+    os_error == Some(NO_ROUTE_TO_HOST) && took < REFUSED_AT_ONCE && same_network
+}
+
+fn in_subnet(ip: Ipv4Addr, own: Ipv4Addr, netmask: Ipv4Addr) -> bool {
+    let mask = u32::from(netmask);
+    u32::from(ip) & mask == u32::from(own) & mask
+}
+
+fn on_own_network(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => interfaces().iter().any(|a| in_subnet(ip, a.ip, a.netmask)),
+        IpAddr::V6(_) => false,
+    }
+}
+
 /// (address to send from, address to send to): every network this device is on.
 fn broadcast_routes() -> Vec<(Ipv4Addr, Ipv4Addr)> {
     if cfg!(test) {
@@ -575,10 +606,14 @@ pub async fn join(target: &str, code: &str, vault: &Vault, gate: &Mutex<()>) -> 
              and the firewall on that device has to let OwnSSH accept connections"
         )
     };
+    let started = Instant::now();
     let mut stream = match timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(e)) => {
             log_warn!("[lan] connecting to {addr} failed: {e}");
+            if cfg!(target_os = "macos") && looks_blocked(e.raw_os_error(), started.elapsed(), on_own_network(addr.ip())) {
+                return Err(LocalNetworkBlocked.into());
+            }
             return Err(unreachable());
         }
         Err(_) => return Err(unreachable()),
@@ -782,6 +817,21 @@ mod tests {
         // Equal lists: the ids decide, and the two sides agree
         assert!(yields_to(3, "bb", &found("aa", 3)));
         assert!(!yields_to(3, "aa", &found("bb", 3)));
+    }
+
+    #[test]
+    fn a_refusal_by_macos_is_told_from_a_device_that_is_gone() {
+        let at_once = Duration::from_millis(2);
+        assert!(looks_blocked(Some(65), at_once, true));
+        // Looked for and not found, another error, another network
+        assert!(!looks_blocked(Some(65), Duration::from_secs(3), true));
+        assert!(!looks_blocked(Some(61), at_once, true));
+        assert!(!looks_blocked(None, at_once, true));
+        assert!(!looks_blocked(Some(65), at_once, false));
+
+        let (own, mask) = (Ipv4Addr::new(192, 168, 1, 5), Ipv4Addr::new(255, 255, 255, 0));
+        assert!(in_subnet(Ipv4Addr::new(192, 168, 1, 6), own, mask));
+        assert!(!in_subnet(Ipv4Addr::new(192, 168, 2, 6), own, mask));
     }
 
     #[tokio::test]

@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 const DEFAULT_REMOTE_PATH: &str = "~/.ownssh-sync";
+/// System Settings → Privacy & Security → Local Network.
+const MACOS_LOCAL_NETWORK: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork";
 
 // ---------------------------------------------------------------- server form
 
@@ -332,6 +334,9 @@ pub struct SyncSettings {
     lan: Option<LanPairing>,
     /// Where computers that show a code are asked for; another port only in tests.
     discovery_port: u16,
+    /// The last attempt to connect was refused by macOS itself: this computer can be
+    /// connected to, but neither connects nor answers a search.
+    network_blocked: bool,
     /// Opened as "Connect a device": only the pairing over the network, and leaving
     /// it leaves the window.
     pub lan_only: bool,
@@ -472,6 +477,7 @@ impl SyncSettings {
             status: None,
             lan: None,
             discovery_port: lan_pair::PORT,
+            network_blocked: false,
             lan_only: false,
             from_settings: false,
         }
@@ -517,7 +523,7 @@ impl SyncSettings {
 
     /// The steps the pairing takes by itself: which side this device is on.
     fn steer_lan(&mut self, ctx: &egui::Context, core: &Arc<Core>) {
-        let port = self.discovery_port;
+        let (port, blocked) = (self.discovery_port, self.network_blocked);
         match &mut self.lan {
             Some(LanPairing::Looking { search: search @ None }) => *search = Some(spawn_search(core, ctx, port, LOOK_FIRST)),
             Some(LanPairing::Looking { search: Some(search) }) => {
@@ -532,8 +538,9 @@ impl SyncSettings {
                 }
             }
             // Both computers were started at the same moment and both show a code:
-            // the one with the shorter list asks for the other's instead
-            Some(LanPairing::Showing { me, search, searched_at, .. }) => {
+            // the one with the shorter list asks for the other's instead. Not when
+            // macOS keeps this one from connecting: its code is the only way then.
+            Some(LanPairing::Showing { me, search, searched_at, .. }) if !blocked => {
                 let mut ahead = Vec::new();
                 if let Some(found) = search.as_ref().and_then(|s| s.take()) {
                     *search = None;
@@ -561,6 +568,7 @@ impl SyncSettings {
                 Some(Ok(report)) => Some(Ok(report)),
                 // Stays on the form: a mistyped code is the usual reason, and it is one field away
                 Some(Err(e)) => {
+                    self.network_blocked = e.is::<lan_pair::LocalNetworkBlocked>();
                     *task = None;
                     *error = Some(format!("{e:#}"));
                     failed_attempt = true;
@@ -579,6 +587,7 @@ impl SyncSettings {
         self.refresh(core);
         match result {
             Ok(report) => {
+                self.network_blocked = false;
                 self.status = Some(SyncStatus::Ok(pairing_summary(&report)));
                 core.schedule_sync(2000);
                 true
@@ -601,7 +610,14 @@ impl SyncSettings {
     }
 
     /// The window while a pairing is under way.
-    fn show_lan(lan: &mut LanPairing, ui: &mut egui::Ui, ctx: &egui::Context, core: &Arc<Core>, discovery_port: u16) -> LanStep {
+    fn show_lan(
+        lan: &mut LanPairing,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        core: &Arc<Core>,
+        discovery_port: u16,
+        network_blocked: bool,
+    ) -> LanStep {
         let mut step = LanStep::Stay;
         match lan {
             LanPairing::Looking { .. } => {
@@ -644,13 +660,31 @@ impl SyncSettings {
                     ui.label(RichText::new(lan_pair::display_code(code)).monospace().size(FONT_CODE).color(TEXT));
                 });
                 ui.add_space(16.0);
-                ui.label(RichText::new("There: Settings → Connect a device. It finds this computer and asks for the code.").color(TEXT_MID).size(FONT_META));
+                if network_blocked {
+                    // Nothing leaves this computer, an answer to a search included
+                    ui.label(
+                        RichText::new("There: Settings → Connect a device. If it shows a code of its own, press Cancel, then Enter a code.")
+                            .color(TEXT_MID)
+                            .size(FONT_META),
+                    );
+                    ui.label(
+                        RichText::new(format!("It cannot find this computer by itself. Type the address: {}", addresses.join(" or ")))
+                            .color(YELLOW)
+                            .size(FONT_META),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("There: Settings → Connect a device. It finds this computer and asks for the code.")
+                            .color(TEXT_MID)
+                            .size(FONT_META),
+                    );
+                }
                 ui.label(
                     RichText::new("The other computer starts using this one's key; the servers of both are kept and appear on both")
                         .color(TEXT_DIM)
                         .size(FONT_META),
                 );
-                if !addresses.is_empty() {
+                if !addresses.is_empty() && !network_blocked {
                     ui.label(
                         RichText::new(format!("If it does not find this computer by itself, the address is {}", addresses.join(" or ")))
                             .color(TEXT_DIM)
@@ -744,6 +778,27 @@ impl SyncSettings {
                 if let Some(error) = error {
                     ui.add_space(4.0);
                     ui.label(RichText::new(error.as_str()).color(RED).size(FONT_META));
+                    if network_blocked {
+                        ui.label(
+                            RichText::new(
+                                "Show the code on this computer instead and type it on the other one: that needs no permission. \
+                                 Or turn on OwnSSH under Privacy & Security → Local Network and press Connect again.",
+                            )
+                            .color(TEXT_MID)
+                            .size(FONT_META),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Show a code here").clicked() {
+                                step = LanStep::Show;
+                            }
+                            if ui.button("Open macOS settings").clicked()
+                                && let Err(e) = open::that(MACOS_LOCAL_NETWORK)
+                            {
+                                crate::log_warn!("[lan] could not open the macOS settings: {e}");
+                            }
+                        });
+                    }
                 }
                 ui.add_space(16.0);
                 footer(ui, |ui| {
@@ -812,10 +867,10 @@ impl SyncSettings {
 
         let title = if self.lan_only { "Connect a device" } else { "Sync between devices" };
         Dialog::new(title, 520.0).show(ctx, |ui| {
-            let discovery_port = self.discovery_port;
+            let (discovery_port, network_blocked) = (self.discovery_port, self.network_blocked);
             if let Some(lan) = &mut self.lan {
                 let choosing = matches!(lan, LanPairing::Choosing);
-                match Self::show_lan(lan, ui, ctx, core, discovery_port) {
+                match Self::show_lan(lan, ui, ctx, core, discovery_port, network_blocked) {
                     LanStep::Stay => {}
                     LanStep::Show => self.start_showing(ctx, core),
                     LanStep::Enter => {
@@ -1458,6 +1513,41 @@ mod tests {
         let (_, _) = show_code(&mut a);
         a.window.lan = None;
         frame(&mut a);
+    }
+
+    #[test]
+    fn a_mac_kept_off_the_network_pairs_by_showing_the_code_itself() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (mut mac, mut other) = (device(&rt, "old"), device(&rt, "new"));
+        mac.window.lan = Some(LanPairing::entering(Vec::new(), None));
+        let refused = Pending::spawn(&mac.core, &mac.ctx, async { Err(lan_pair::LocalNetworkBlocked.into()) });
+        let Some(LanPairing::Entering { task, .. }) = &mut mac.window.lan else { unreachable!() };
+        *task = Some(refused);
+        until(&mut mac, "the refusal on the form", |d| matches!(&d.window.lan, Some(LanPairing::Entering { task: None, error: Some(_), .. })));
+        assert!(mac.window.network_blocked);
+
+        // "Show a code here": it keeps its code even with a longer list around
+        let (elsewhere, _, _, discovery) = listening();
+        for id in ["new-2", "new-3"] {
+            let mut more = other.core.vault.servers().unwrap().remove(0);
+            (more.id, more.name) = (id.into(), id.into());
+            other.core.vault.save_server(&more).unwrap();
+        }
+        other.window.show_code_of(elsewhere, &other.ctx, &other.core);
+        mac.window.discovery_port = discovery;
+        let (target, code) = show_code(&mut mac);
+        for _ in 0..100 {
+            frame(&mut mac);
+            frame(&mut other);
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(matches!(mac.window.lan, Some(LanPairing::Showing { .. })));
+
+        enter_code(&mut other, &target, &code);
+        settle(&mut mac, &mut other, |a, b| a.window.lan.is_none() && b.window.lan.is_none());
+        assert!(!mac.window.network_blocked);
+        assert_eq!(mac.core.vault.servers().unwrap().len(), 4);
+        assert_eq!(other.core.vault.servers().unwrap().len(), 4);
     }
 
     /// A code on show on the loopback, findable through the port returned last.
