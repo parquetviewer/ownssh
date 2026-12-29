@@ -50,6 +50,97 @@ pub fn base_local(p: &str) -> String {
     p.trim_end_matches('/').rsplit('/').next().unwrap_or(p).to_string()
 }
 
+/// `name`, as sent by a server, turned into one this machine can hold a file under.
+/// Servers allow names that mean something else here: on Windows `log-12:30.txt`
+/// would write into a hidden stream of a file called `log-12`, and a backslash
+/// would leave the folder the file was meant for.
+pub fn safe_name(name: &str) -> String {
+    let refused = |c: char| c == '/' || c == '\0' || (cfg!(windows) && (c < ' ' || r#"\:*?"<>|"#.contains(c)));
+    let mut safe: String = name.chars().map(|c| if refused(c) { '_' } else { c }).collect();
+    if safe.is_empty() || safe == "." || safe == ".." {
+        return "_".into();
+    }
+    if cfg!(windows) {
+        // Windows drops these from the end of a name, so `a.` would land on `a`
+        if safe.ends_with(['.', ' ']) {
+            safe.pop();
+            safe.push('_');
+        }
+        let stem = safe.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+        let numbered = |p: &str| stem.strip_prefix(p).is_some_and(|n| n.len() == 1 && n != "0" && n.chars().all(|c| c.is_ascii_digit()));
+        if ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str()) || numbered("COM") || numbered("LPT") {
+            safe.insert(0, '_');
+        }
+    }
+    safe
+}
+
+/// Names handed out in one local folder during one transfer. Two arrivals must not
+/// land on each other: a server can hold `Readme` and `README` side by side, while
+/// Windows and macOS take them for one file.
+#[derive(Default)]
+pub struct Claimed(std::collections::HashSet<String>);
+
+impl Claimed {
+    fn key(name: &str) -> String {
+        if cfg!(any(windows, target_os = "macos")) { name.to_lowercase() } else { name.to_string() }
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.0.contains(&Self::key(name))
+    }
+
+    pub fn add(&mut self, name: &str) {
+        self.0.insert(Self::key(name));
+    }
+
+    /// The name an entry called `name` on the server gets in a folder being filled.
+    pub fn claim(&mut self, name: &str, is_directory: bool) -> String {
+        let name = next_free_name(&safe_name(name), is_directory, |c| self.has(c));
+        self.add(&name);
+        name
+    }
+}
+
+/// Files and folders that transfers are writing at this moment, as the user will see
+/// them — a download has no file under its own name until it is complete.
+static ARRIVING: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Holds places in `ARRIVING` for as long as the transfer runs.
+pub struct Arriving(Vec<String>);
+
+impl Arriving {
+    pub fn new<'a>(paths: impl Iterator<Item = &'a String>) -> Arriving {
+        let keys: Vec<String> = paths.map(|p| Claimed::key(p)).collect();
+        ARRIVING.lock().unwrap().extend(keys.iter().cloned());
+        Arriving(keys)
+    }
+}
+
+impl Drop for Arriving {
+    fn drop(&mut self) {
+        let mut all = ARRIVING.lock().unwrap();
+        for key in &self.0 {
+            all.remove(key);
+        }
+    }
+}
+
+/// Another transfer is writing `path` right now.
+pub fn is_arriving(path: &str) -> bool {
+    ARRIVING.lock().unwrap().contains(&Claimed::key(path))
+}
+
+/// Both paths lead to one file or folder that exists.
+fn is_same(a: &Path, b: &Path) -> bool {
+    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// `dir` is `folder` itself or somewhere inside it.
+pub fn is_inside(dir: &str, folder: &str) -> bool {
+    matches!((fs::canonicalize(native(dir)), fs::canonicalize(native(folder))), (Ok(d), Ok(f)) if d.starts_with(&f))
+}
+
 // ---- Reading ----
 
 pub fn home_dir() -> String {
@@ -115,7 +206,11 @@ pub fn is_directory(p: &str) -> bool {
 
 /// Which of `names` are already in `dir` — the conflict check before a drop.
 pub fn conflicts(dir: &str, names: &[String]) -> Vec<String> {
-    names.iter().filter(|n| exists(&join_local(dir, n))).cloned().collect()
+    let taken = |n: &str| {
+        let path = join_local(dir, &safe_name(n));
+        exists(&path) || is_arriving(&path)
+    };
+    names.iter().filter(|n| taken(n)).cloned().collect()
 }
 
 // ---- Writing ----
@@ -140,12 +235,136 @@ pub fn delete(p: &str) -> Result<()> {
     Ok(())
 }
 
+/// Refuses to take the place of something else, as a server does. The OS would
+/// replace it without a word. Changing only the case of a name is still a rename.
 pub fn rename(from: &str, to: &str) -> Result<()> {
-    Ok(fs::rename(native(from), native(to))?)
+    let (source, target) = (native(from), native(to));
+    if fs::symlink_metadata(&target).is_ok() && !is_same(&source, &target) {
+        anyhow::bail!("{} already exists", base_local(to));
+    }
+    Ok(fs::rename(source, target)?)
 }
 
-pub fn open_with_os(p: &str) -> Result<()> {
-    open::that(native(p)).with_context(|| format!("cannot open {p}"))
+/// Opens `p` in its default program. A file no program is set up for gets the
+/// "Open with" dialog on Windows, as it does when double-clicked in Explorer.
+pub async fn open_with_default(p: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        // Starting a program can take a moment and may want COM: not on the caller's thread
+        let path = p.to_path_buf();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(windows_open(&path));
+        });
+        match rx.await.context("opening the file was interrupted")? {
+            Ok(()) => Ok(()),
+            Err(e) if has_no_program(&e) => open_with_chooser(p).await,
+            // The user said no to the administrator prompt
+            Err(e) if e.raw_os_error() == Some(ERROR_CANCELLED) => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("cannot open {}", p.display())),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        open::that(p).with_context(|| format!("cannot open {}", p.display()))
+    }
+}
+
+#[cfg(windows)]
+const ERROR_CANCELLED: i32 = 1223;
+
+/// Windows has no program for this type of file, or the one it had is gone.
+#[cfg(windows)]
+fn has_no_program(e: &std::io::Error) -> bool {
+    const ERROR_NO_ASSOCIATION: i32 = 1155;
+    e.raw_os_error() == Some(ERROR_NO_ASSOCIATION)
+}
+
+/// What a double click does, except that a failure is returned and not shown.
+#[cfg(windows)]
+fn windows_open(path: &Path) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    /// SHELLEXECUTEINFOW
+    #[repr(C)]
+    struct ShellExecuteInfo {
+        size: u32,
+        mask: u32,
+        hwnd: *mut c_void,
+        verb: *const u16,
+        file: *const u16,
+        parameters: *const u16,
+        directory: *const u16,
+        show: i32,
+        inst_app: *mut c_void,
+        id_list: *mut c_void,
+        class: *const u16,
+        class_key: *mut c_void,
+        hot_key: u32,
+        icon_or_monitor: *mut c_void,
+        process: *mut c_void,
+    }
+    // The thread ends right after the call, so the call has to finish its work first
+    const SEE_MASK_NOASYNC: u32 = 0x100;
+    const SEE_MASK_FLAG_NO_UI: u32 = 0x400;
+    const SW_SHOWNORMAL: i32 = 1;
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteExW(info: *mut ShellExecuteInfo) -> i32;
+    }
+    let wide = shell_path(path)?;
+    let mut info = ShellExecuteInfo {
+        size: std::mem::size_of::<ShellExecuteInfo>() as u32,
+        mask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        hwnd: std::ptr::null_mut(),
+        verb: std::ptr::null(),
+        file: wide.as_ptr(),
+        parameters: std::ptr::null(),
+        directory: std::ptr::null(),
+        show: SW_SHOWNORMAL,
+        inst_app: std::ptr::null_mut(),
+        id_list: std::ptr::null_mut(),
+        class: std::ptr::null(),
+        class_key: std::ptr::null_mut(),
+        hot_key: 0,
+        icon_or_monitor: std::ptr::null_mut(),
+        process: std::ptr::null_mut(),
+    };
+    with_com(|| {
+        // SAFETY: `info` is laid out as SHELLEXECUTEINFOW with its size filled in, and
+        // `wide` is a NUL-terminated UTF-16 string that outlives the call.
+        match unsafe { ShellExecuteExW(&mut info) } {
+            0 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    })
+}
+
+/// `path` the way the shell takes it: full, with backslashes, NUL-terminated.
+#[cfg(windows)]
+fn shell_path(path: &Path) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    Ok(std::path::absolute(path)?.as_os_str().encode_wide().chain(std::iter::once(0)).collect())
+}
+
+/// Runs `f` with COM initialised on this thread, for that long only.
+#[cfg(windows)]
+fn with_com<T>(f: impl FnOnce() -> T) -> T {
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut std::ffi::c_void, coinit: u32) -> i32;
+        fn CoUninitialize();
+    }
+    // SAFETY: the reserved argument is null as required, and COM is released only
+    // when this call is the one that got it.
+    unsafe {
+        let init = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+        let result = f();
+        if init >= 0 {
+            CoUninitialize();
+        }
+        result
+    }
 }
 
 /// Lets the user pick the program that opens `p`, instead of the default one.
@@ -160,9 +379,9 @@ pub async fn open_with_chooser(p: &Path) -> Result<()> {
         std::thread::spawn(move || {
             let _ = tx.send(windows_open_with(&path));
         });
-        let hr = rx.await.context("the Open with dialog went away")?;
+        let hr = rx.await.context("the Open with dialog went away")??;
         // Closing the dialog without a choice is not an error
-        const CANCELLED: i32 = 0x8007_04C7_u32 as i32;
+        const CANCELLED: i32 = (0x8007_0000 | ERROR_CANCELLED as u32) as i32;
         if hr < 0 && hr != CANCELLED {
             anyhow::bail!("cannot open {} (error 0x{:08X})", p.display(), hr as u32);
         }
@@ -181,8 +400,7 @@ pub async fn open_with_chooser(p: &Path) -> Result<()> {
 
 /// The system "How do you want to open this file?" dialog. Returns its HRESULT.
 #[cfg(windows)]
-fn windows_open_with(path: &Path) -> i32 {
-    use std::os::windows::ffi::OsStrExt;
+fn windows_open_with(path: &Path) -> std::io::Result<i32> {
     #[repr(C)]
     struct OpenAsInfo {
         file: *const u16,
@@ -191,67 +409,75 @@ fn windows_open_with(path: &Path) -> i32 {
     }
     const OAIF_ALLOW_REGISTRATION: u32 = 0x1;
     const OAIF_EXEC: u32 = 0x4;
-    const COINIT_APARTMENTTHREADED: u32 = 0x2;
     #[link(name = "shell32")]
     unsafe extern "system" {
         fn SHOpenWithDialog(hwnd: *mut std::ffi::c_void, info: *const OpenAsInfo) -> i32;
     }
-    #[link(name = "ole32")]
-    unsafe extern "system" {
-        fn CoInitializeEx(reserved: *mut std::ffi::c_void, coinit: u32) -> i32;
-        fn CoUninitialize();
-    }
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let wide = shell_path(path)?;
     let info = OpenAsInfo { file: wide.as_ptr(), class: std::ptr::null(), flags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC };
-    // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call, and
-    // COM is initialised on this thread for the call's duration only.
-    unsafe {
-        let init = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
-        let hr = SHOpenWithDialog(std::ptr::null_mut(), &info);
-        if init >= 0 {
-            CoUninitialize();
-        }
-        hr
-    }
+    // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call.
+    Ok(with_com(|| unsafe { SHOpenWithDialog(std::ptr::null_mut(), &info) }))
 }
 
-/// `report.txt` beside an existing one becomes `report (2).txt`.
-pub fn unique_name(dir: &str, name: &str) -> String {
-    let is_dir = is_directory(&join_local(dir, name));
-    next_free_name(name, is_dir, |candidate| exists(&join_local(dir, candidate)))
+/// `report.txt` beside an existing one, or one that arrived a moment ago, becomes
+/// `report (2).txt`.
+pub fn unique_name(dir: &str, name: &str, is_directory: bool, claimed: &Claimed) -> String {
+    next_free_name(name, is_directory, |c| {
+        let path = join_local(dir, c);
+        claimed.has(c) || exists(&path) || is_arriving(&path)
+    })
 }
 
-// ---- Local → local copy (files dropped from the OS onto a local pane) ----
-
-#[derive(Clone, Debug)]
-pub struct CopyJob {
-    pub from: PathBuf,
-    pub to: PathBuf,
+/// What a walk over a local tree comes across: `path`, and where it sits under the
+/// source it started from (empty for the source itself).
+pub struct Found {
+    pub path: PathBuf,
+    pub inside: Vec<String>,
+    pub is_dir: bool,
     pub size: u64,
 }
 
-/// Every file under `source`, with the destination each one is headed for.
-/// An empty directory has no files to carry it, so it is created up front.
-fn plan_copy(source: &Path, dest: &Path, out: &mut Vec<CopyJob>) -> Result<()> {
-    let md = fs::metadata(source)?;
-    if !md.is_dir() {
-        out.push(CopyJob { from: source.to_path_buf(), to: dest.to_path_buf(), size: md.len() });
-        return Ok(());
-    }
-    let before = out.len();
-    for item in fs::read_dir(source)? {
-        let item = item?;
-        let name = item.file_name();
-        if item.file_type()?.is_dir() && is_never_transferred(&name.to_string_lossy()) {
-            continue;
+/// Everything under `source` that a transfer carries, folders before what is in them.
+///
+/// Build junk is left behind at every level. A link is carried as what it points at,
+/// except one that leads nowhere, which has nothing to carry, and one that leads back
+/// up its own tree, which would never end.
+pub fn walk(source: &Path) -> Result<Vec<Found>> {
+    fn step(path: &Path, inside: &[String], above: &[PathBuf], out: &mut Vec<Found>) -> Result<()> {
+        let md = fs::metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
+        out.push(Found { path: path.to_path_buf(), inside: inside.to_vec(), is_dir: md.is_dir(), size: md.len() });
+        if !md.is_dir() {
+            return Ok(());
         }
-        plan_copy(&item.path(), &dest.join(&name), out)?;
+        let mut above = above.to_vec();
+        above.push(fs::canonicalize(path)?);
+        for item in fs::read_dir(path).with_context(|| format!("cannot read {}", path.display()))? {
+            let item = item?;
+            let name = item.file_name().to_string_lossy().into_owned();
+            let is_link = item.file_type()?.is_symlink();
+            let is_dir = match fs::metadata(item.path()) {
+                Ok(md) => md.is_dir(),
+                Err(_) if is_link => continue,
+                Err(e) => return Err(e).with_context(|| format!("cannot read {}", item.path().display())),
+            };
+            if is_dir && is_never_transferred(&name) {
+                continue;
+            }
+            if is_dir && is_link && fs::canonicalize(item.path()).is_ok_and(|real| above.contains(&real)) {
+                continue;
+            }
+            let mut inside = inside.to_vec();
+            inside.push(name);
+            step(&item.path(), &inside, &above, out)?;
+        }
+        Ok(())
     }
-    if out.len() == before {
-        fs::create_dir_all(dest)?;
-    }
-    Ok(())
+    let mut out = Vec::new();
+    step(source, &[], &[], &mut out)?;
+    Ok(out)
 }
+
+// ---- Local → local copy (files dropped from the OS onto a local pane) ----
 
 pub type ProgressFn = std::sync::Arc<dyn Fn(Progress) + Send + Sync>;
 
@@ -262,21 +488,30 @@ pub async fn copy_into(
     on_progress: ProgressFn,
 ) -> Result<()> {
     let base = native(dest_dir);
-    let mut jobs = Vec::new();
+    let mut found = Vec::new();
     for (src, name) in sources.iter().zip(names) {
-        plan_copy(&native(src), &base.join(name), &mut jobs)?;
+        for item in walk(&native(src))? {
+            let to = item.inside.iter().fold(base.join(name), |p, part| p.join(part));
+            found.push((item, to));
+        }
     }
 
-    let total: u64 = jobs.iter().map(|j| j.size).sum();
+    let total: u64 = found.iter().filter(|(f, _)| !f.is_dir).map(|(f, _)| f.size).sum();
     let mut transferred = 0u64;
 
-    for job in &jobs {
-        let label = to_display_path(job.to.strip_prefix(&base).unwrap_or(&job.to));
-        if let Some(parent) = job.to.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+    for (item, to) in &found {
+        if item.is_dir {
+            tokio::fs::create_dir_all(to).await?;
+            continue;
         }
-        let mut input = tokio::fs::File::open(&job.from).await?;
-        let mut output = tokio::fs::File::create(&job.to).await?;
+        // Dropped back where it came from: writing it over itself would empty it first
+        if is_same(&item.path, to) {
+            transferred += item.size;
+            continue;
+        }
+        let label = to_display_path(to.strip_prefix(&base).unwrap_or(to));
+        let mut input = tokio::fs::File::open(&item.path).await.with_context(|| format!("cannot read {}", item.path.display()))?;
+        let mut output = tokio::fs::File::create(to).await.with_context(|| format!("cannot write {}", to.display()))?;
         let mut buf = vec![0u8; 256 * 1024];
         loop {
             let n = input.read(&mut buf).await?;
@@ -288,6 +523,9 @@ pub async fn copy_into(
             on_progress(Progress { transferred, total, current_file: label.clone() });
         }
         output.flush().await?;
+        // A script stays one that can be run
+        #[cfg(unix)]
+        output.set_permissions(input.metadata().await?.permissions()).await?;
     }
     on_progress(Progress { transferred: total, total, current_file: String::new() });
     Ok(())
@@ -314,6 +552,86 @@ mod tests {
         assert_eq!(join_local("/", "x"), "/x");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_missing_file_is_a_plain_error_and_not_a_missing_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = windows_open(&dir.path().join("gone.txt")).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        assert!(!has_no_program(&e));
+        assert!(has_no_program(&std::io::Error::from_raw_os_error(1155)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_shell_gets_backslashes() {
+        let wide = shell_path(Path::new("C:/some dir/data.db")).unwrap();
+        assert_eq!(String::from_utf16(&wide).unwrap(), "C:\\some dir\\data.db\0");
+    }
+
+    #[test]
+    fn names_from_a_server_stay_in_their_folder() {
+        assert_eq!(safe_name("report.txt"), "report.txt");
+        assert_eq!(safe_name(".env"), ".env");
+        assert_eq!(safe_name(".."), "_");
+        assert_eq!(safe_name("../../evil"), ".._.._evil");
+        if cfg!(windows) {
+            assert_eq!(safe_name("log-12:30.txt"), "log-12_30.txt");
+            assert_eq!(safe_name("..\\..\\evil"), ".._.._evil");
+            assert_eq!(safe_name("what?."), "what__");
+            assert_eq!(safe_name("aux.log"), "_aux.log");
+            assert_eq!(safe_name("com1"), "_com1");
+            assert_eq!(safe_name("company.txt"), "company.txt");
+        }
+        let mut claimed = Claimed::default();
+        assert_eq!(claimed.claim("README", false), "README");
+        let second = claimed.claim("readme", false);
+        assert_eq!(second, if cfg!(any(windows, target_os = "macos")) { "readme (2)" } else { "readme" });
+    }
+
+    #[test]
+    fn renaming_does_not_replace_another_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |n: &str| to_display_path(&dir.path().join(n));
+        fs::write(at("a.txt"), "a").unwrap();
+        fs::write(at("b.txt"), "b").unwrap();
+        assert!(rename(&at("a.txt"), &at("b.txt")).is_err());
+        assert_eq!(fs::read_to_string(at("b.txt")).unwrap(), "b");
+        rename(&at("a.txt"), &at("A.txt")).unwrap();
+        rename(&at("A.txt"), &at("c.txt")).unwrap();
+        assert_eq!(fs::read_to_string(at("c.txt")).unwrap(), "a");
+    }
+
+    /// `link` leads to the folder `to`. On Windows a junction, which needs no rights.
+    fn link_dir(to: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(to, link).unwrap();
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(to).output().unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+    }
+
+    #[test]
+    fn a_walk_survives_links_that_lead_back_or_nowhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, other) = (dir.path().join("tree"), dir.path().join("other"));
+        fs::create_dir_all(tree.join("sub")).unwrap();
+        fs::write(tree.join("sub/f.txt"), "f").unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("o.txt"), "o").unwrap();
+        fs::create_dir(dir.path().join("gone")).unwrap();
+        link_dir(&tree, &tree.join("sub").join("back"));
+        link_dir(&other, &tree.join("other"));
+        link_dir(&dir.path().join("gone"), &tree.join("broken"));
+        fs::remove_dir(dir.path().join("gone")).unwrap();
+
+        let mut found: Vec<String> = walk(&tree).unwrap().into_iter().map(|f| f.inside.join("/")).collect();
+        found.sort();
+        assert_eq!(found, ["", "other", "other/o.txt", "sub", "sub/f.txt"]);
+    }
+
     #[test]
     fn list_sorts_folders_first() {
         let dir = tempfile::tempdir().unwrap();
@@ -332,9 +650,9 @@ mod tests {
         let d = to_display_path(dir.path());
         fs::write(dir.path().join("report.txt"), "").unwrap();
         fs::create_dir(dir.path().join("my.backup")).unwrap();
-        assert_eq!(unique_name(&d, "report.txt"), "report (2).txt");
-        assert_eq!(unique_name(&d, "my.backup"), "my.backup (2)");
-        assert_eq!(unique_name(&d, "fresh.txt"), "fresh.txt");
+        assert_eq!(unique_name(&d, "report.txt", false, &Claimed::default()), "report (2).txt");
+        assert_eq!(unique_name(&d, "my.backup", true, &Claimed::default()), "my.backup (2)");
+        assert_eq!(unique_name(&d, "fresh.txt", false, &Claimed::default()), "fresh.txt");
     }
 
     #[tokio::test]

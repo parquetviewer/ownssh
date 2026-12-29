@@ -26,20 +26,33 @@ const PASSWORD: &str = "correct horse";
 
 // ---------------------------------------------------------------- test server
 
+/// What a real server has and a folder on the machine running the tests may not.
+#[derive(Default)]
+struct Quirks {
+    /// Unix modes, by path on disk.
+    modes: Mutex<HashMap<PathBuf, u32>>,
+    /// Remote paths that are not a name this machine can hold, and the file behind each.
+    aliases: Mutex<HashMap<String, PathBuf>>,
+    /// Links, by remote path, and the remote path each leads to.
+    links: Mutex<HashMap<String, String>>,
+}
+
 #[derive(Clone)]
 struct TestServer {
     root: PathBuf,
+    quirks: Arc<Quirks>,
 }
 
 impl russh::server::Server for TestServer {
     type Handler = Session_;
     fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self::Handler {
-        Session_ { root: self.root.clone(), channels: HashMap::new() }
+        Session_ { root: self.root.clone(), quirks: self.quirks.clone(), channels: HashMap::new() }
     }
 }
 
 struct Session_ {
     root: PathBuf,
+    quirks: Arc<Quirks>,
     channels: HashMap<ChannelId, Channel<Msg>>,
 }
 
@@ -68,7 +81,7 @@ impl russh::server::Handler for Session_ {
         }
         let channel = self.channels.remove(&id).unwrap();
         session.channel_success(id)?;
-        russh_sftp::server::run(channel.into_stream(), Fs::new(self.root.clone())).await;
+        russh_sftp::server::run(channel.into_stream(), Fs::new(self.root.clone(), self.quirks.clone())).await;
         Ok(())
     }
 }
@@ -80,15 +93,35 @@ enum Open {
 
 struct Fs {
     root: PathBuf,
+    quirks: Arc<Quirks>,
     handles: HashMap<String, Open>,
     next: u32,
 }
 
 impl Fs {
-    fn new(root: PathBuf) -> Fs {
-        Fs { root, handles: HashMap::new(), next: 0 }
+    fn new(root: PathBuf, quirks: Arc<Quirks>) -> Fs {
+        Fs { root, quirks, handles: HashMap::new(), next: 0 }
+    }
+    /// `attrs_of`, with the mode this path was given.
+    fn attrs(&self, path: &Path, md: &std::fs::Metadata) -> FileAttributes {
+        let mut a = attrs_of(md);
+        if let Some(mode) = self.quirks.modes.lock().unwrap().get(path) {
+            a.permissions = Some(*mode);
+        }
+        a
+    }
+    fn set_mode(&self, path: PathBuf, mode: Option<u32>) {
+        if let Some(mode) = mode {
+            self.quirks.modes.lock().unwrap().insert(path, 0o100000 | mode);
+        }
     }
     fn path(&self, p: &str) -> PathBuf {
+        if let Some(to) = self.quirks.links.lock().unwrap().get(p) {
+            return self.root.join(to.trim_start_matches('/'));
+        }
+        if let Some(real) = self.quirks.aliases.lock().unwrap().get(p) {
+            return real.clone();
+        }
         let p = p.trim_start_matches('.').trim_start_matches('/');
         self.root.join(p)
     }
@@ -140,17 +173,29 @@ impl russh_sftp::server::Handler for Fs {
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, StatusCode> {
         let clean = if path == "." || path.is_empty() { "/".to_string() } else { path };
+        let clean = self.quirks.links.lock().unwrap().get(&clean).cloned().unwrap_or(clean);
         Ok(Name { id, files: vec![File::dummy(clean)] })
     }
 
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
-        let md = std::fs::metadata(self.path(&path)).map_err(code)?;
-        Ok(Attrs { id, attrs: attrs_of(&md) })
+        let real = self.path(&path);
+        let md = std::fs::metadata(&real).map_err(code)?;
+        Ok(Attrs { id, attrs: self.attrs(&real, &md) })
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
-        let md = std::fs::symlink_metadata(self.path(&path)).map_err(code)?;
-        Ok(Attrs { id, attrs: attrs_of(&md) })
+        let real = self.path(&path);
+        let md = std::fs::symlink_metadata(&real).map_err(code)?;
+        let mut attrs = self.attrs(&real, &md);
+        if self.quirks.links.lock().unwrap().contains_key(&path) {
+            attrs.permissions = Some(0o120777);
+        }
+        Ok(Attrs { id, attrs })
+    }
+
+    async fn setstat(&mut self, id: u32, path: String, attrs: FileAttributes) -> Result<Status, StatusCode> {
+        self.set_mode(self.path(&path), attrs.permissions);
+        Ok(ok(id))
     }
 
     async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, StatusCode> {
@@ -166,7 +211,15 @@ impl russh_sftp::server::Handler for Fs {
         for e in std::fs::read_dir(&dir).map_err(code)? {
             let e = e.map_err(code)?;
             let md = e.metadata().map_err(code)?;
-            files.push(File::new(e.file_name().to_string_lossy().into_owned(), attrs_of(&md)));
+            files.push(File::new(e.file_name().to_string_lossy().into_owned(), self.attrs(&e.path(), &md)));
+        }
+        for (remote, real) in self.quirks.aliases.lock().unwrap().iter() {
+            if let Some((parent, name)) = remote.split_once("//")
+                && parent == path
+            {
+                let md = std::fs::metadata(real).map_err(code)?;
+                files.push(File::new(name.to_string(), attrs_of(&md)));
+            }
         }
         Ok(Handle { id, handle: self.handle(Open::Dir(Some(files))) })
     }
@@ -181,10 +234,15 @@ impl russh_sftp::server::Handler for Fs {
         }
     }
 
-    async fn open(&mut self, id: u32, filename: String, flags: OpenFlags, _a: FileAttributes) -> Result<Handle, StatusCode> {
+    async fn open(&mut self, id: u32, filename: String, flags: OpenFlags, a: FileAttributes) -> Result<Handle, StatusCode> {
         let mut opts: std::fs::OpenOptions = flags.into();
         opts.read(flags.contains(OpenFlags::READ));
-        let f = opts.open(self.path(&filename)).map_err(code)?;
+        let real = self.path(&filename);
+        let is_new = !real.exists();
+        let f = opts.open(&real).map_err(code)?;
+        if is_new {
+            self.set_mode(real, a.permissions);
+        }
         Ok(Handle { id, handle: self.handle(Open::File(f)) })
     }
 
@@ -225,7 +283,11 @@ impl russh_sftp::server::Handler for Fs {
     }
 
     async fn remove(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
-        std::fs::remove_file(self.path(&path)).map_err(code)?;
+        if self.quirks.links.lock().unwrap().remove(&path).is_none() {
+            let real = self.path(&path);
+            std::fs::remove_file(&real).map_err(code)?;
+            self.quirks.modes.lock().unwrap().remove(&real);
+        }
         Ok(ok(id))
     }
 
@@ -235,12 +297,21 @@ impl russh_sftp::server::Handler for Fs {
         if target.exists() {
             return Err(StatusCode::Failure);
         }
-        std::fs::rename(self.path(&from), target).map_err(code)?;
+        let source = self.path(&from);
+        std::fs::rename(&source, &target).map_err(code)?;
+        let mut modes = self.quirks.modes.lock().unwrap();
+        if let Some(mode) = modes.remove(&source) {
+            modes.insert(target, mode);
+        }
         Ok(ok(id))
     }
 }
 
 async fn start_server(root: &Path) -> u16 {
+    start_quirky_server(root, Arc::default()).await
+}
+
+async fn start_quirky_server(root: &Path, quirks: Arc<Quirks>) -> u16 {
     let key = russh::keys::PrivateKey::from_openssh(HOST_KEY).expect("test host key");
     let config = russh::server::Config {
         auth_rejection_time: Duration::from_millis(1),
@@ -250,7 +321,7 @@ async fn start_server(root: &Path) -> u16 {
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let mut server = TestServer { root: root.to_path_buf() };
+    let mut server = TestServer { root: root.to_path_buf(), quirks };
     tokio::spawn(async move {
         let _ = server.run_on_socket(Arc::new(config), &listener).await;
     });
@@ -266,6 +337,11 @@ struct Client {
 }
 
 fn client(trust: bool) -> Client {
+    client_that_thinks(trust, Duration::ZERO)
+}
+
+/// Answers the question about the host key after `pause`.
+fn client_that_thinks(trust: bool, pause: Duration) -> Client {
     let dir = tempfile::tempdir().unwrap();
     let (notifier, rx) = Notifier::new(Arc::new(|| {}));
     let prompts = Arc::new(AtomicUsize::new(0));
@@ -274,6 +350,7 @@ fn client(trust: bool) -> Client {
         while let Ok(ev) = rx.recv() {
             if let UiEvent::HostKeyPrompt { reply, .. } = ev {
                 seen.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(pause);
                 let _ = reply.send(trust);
             }
         }
@@ -629,4 +706,191 @@ async fn a_dropped_connection_resumes_instead_of_starting_over() {
     transfer::upload_paths(&c.pool, &a, &[to_display_path(&src)], &["up.bin".to_string()], "/", cutter.progress()).await.unwrap();
     cutter.check();
     assert!(std::fs::read(root.path().join("up.bin")).unwrap() == data, "uploaded bytes differ");
+}
+
+fn watcher() -> ownssh::file_watcher::FileWatcher {
+    ownssh::file_watcher::FileWatcher::new(Notifier::new(Arc::new(|| {})).0)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_of_one_name_are_opened_side_by_side() {
+    let root = tempfile::tempdir().unwrap();
+    for d in ["a", "b"] {
+        std::fs::create_dir(root.path().join(d)).unwrap();
+        std::fs::write(root.path().join(d).join("config.py"), d).unwrap();
+    }
+    let port = start_server(root.path()).await;
+    let (c, w, s) = (client(true), watcher(), server_cfg(port, PASSWORD));
+
+    let a = w.open_remote_file(&c.pool, &s, "/a/config.py", None).await.unwrap();
+    let b = w.open_remote_file(&c.pool, &s, "/b/config.py", None).await.unwrap();
+    assert_ne!(a, b, "saving one would send it over the other");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "a");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "b");
+    assert_eq!(a.file_name().unwrap(), "config.py", "the editor shows the real name");
+    w.cleanup_all();
+    assert!(!a.exists() && !b.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edits_that_were_not_sent_survive_reopening_and_quitting() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("notes.txt"), "from the server").unwrap();
+    let port = start_server(root.path()).await;
+    let (c, w, s) = (client(true), watcher(), server_cfg(port, PASSWORD));
+
+    let local = w.open_remote_file(&c.pool, &s, "/notes.txt", None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    std::fs::write(&local, "an hour of work").unwrap();
+    w.open_remote_file(&c.pool, &s, "/notes.txt", None).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&local).unwrap(), "an hour of work", "opening it again threw the edit away");
+    w.cleanup_all();
+    assert_eq!(std::fs::read_to_string(&local).unwrap(), "an hour of work", "quitting threw the edit away");
+    std::fs::remove_file(&local).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sending_an_edit_back_keeps_mode_and_link() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("deploy.sh"), "old").unwrap();
+    let quirks = Arc::new(Quirks::default());
+    quirks.modes.lock().unwrap().insert(root.path().join("deploy.sh"), 0o100750);
+    quirks.links.lock().unwrap().insert("/current.sh".into(), "/deploy.sh".into());
+    let port = start_quirky_server(root.path(), quirks.clone()).await;
+    let (c, s) = (client(true), server_cfg(port, PASSWORD));
+
+    let edited = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(edited.path(), "new").unwrap();
+    ownssh::file_watcher::upload_file_atomic(&c.pool, &s, edited.path(), "/current.sh").await.unwrap();
+
+    assert_eq!(std::fs::read_to_string(root.path().join("deploy.sh")).unwrap(), "new");
+    assert!(quirks.links.lock().unwrap().contains_key("/current.sh"), "the link was replaced by a file");
+    let mode = quirks.modes.lock().unwrap().get(&root.path().join("deploy.sh")).copied();
+    assert_eq!(mode.map(|m| m & 0o777), Some(0o750), "the script can no longer be run");
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1, "something was left behind");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_with_a_socket_and_odd_names_can_be_downloaded_and_deleted() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    std::fs::create_dir(&app).unwrap();
+    std::fs::write(app.join("main.py"), "code").unwrap();
+    std::fs::write(app.join("rpc.sock"), "").unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("odd"), "half past twelve").unwrap();
+    let quirks = Arc::new(Quirks::default());
+    quirks.modes.lock().unwrap().insert(app.join("rpc.sock"), 0o140755);
+    for name in ["log-12:30.txt", "..\\..\\evil.txt"] {
+        // Listed in /app, and asked for by the path the client puts together
+        quirks.aliases.lock().unwrap().insert(format!("/app//{name}"), outside.path().join("odd"));
+        quirks.aliases.lock().unwrap().insert(format!("/app/{name}"), outside.path().join("odd"));
+    }
+    let port = start_quirky_server(root.path(), quirks.clone()).await;
+    let (c, s) = (client(true), server_cfg(port, PASSWORD));
+
+    let base = tempfile::tempdir().unwrap();
+    let dest = base.path().join("x/y");
+    std::fs::create_dir_all(&dest).unwrap();
+    let target = [TransferTarget { path: "/app".into(), is_directory: true }];
+    let into = to_display_path(&dest);
+    let done = transfer::download_to(&c.pool, &s, &target, &into, ConflictPolicy::Replace, quiet());
+    tokio::time::timeout(Duration::from_secs(20), done).await.expect("stuck on the socket").unwrap();
+    assert_eq!(std::fs::read_to_string(dest.join("app/main.py")).unwrap(), "code");
+    assert!(!dest.join("app/rpc.sock").exists());
+    if cfg!(windows) {
+        assert_eq!(std::fs::read_to_string(dest.join("app/log-12_30.txt")).unwrap(), "half past twelve");
+        assert!(dest.join("app/.._.._evil.txt").exists());
+    }
+    assert!(!base.path().join("x/evil.txt").exists(), "a file name led out of the folder");
+
+    quirks.aliases.lock().unwrap().clear();
+    c.pool.delete(&s, "/app").await.unwrap();
+    assert!(!app.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_copied_onto_itself_keeps_its_contents() {
+    // On this machine: dropped back into the folder it is in, and "Replace"
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("a.txt"), "precious").unwrap();
+    std::fs::write(dir.path().join("sub/b.txt"), "too").unwrap();
+    let here = to_display_path(dir.path());
+    let dropped = ["a.txt", "sub"].map(|n| to_display_path(&dir.path().join(n)));
+    transfer::copy_into_local(&here, &dropped, ConflictPolicy::Replace, quiet()).await.unwrap();
+    assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "precious");
+    assert_eq!(std::fs::read_to_string(dir.path().join("sub/b.txt")).unwrap(), "too");
+
+    // On a server that is saved twice
+    let port = start_server(dir.path()).await;
+    let (c, one) = (client(true), server_cfg(port, PASSWORD));
+    let two = ServerConfig { id: "the same one".into(), ..one.clone() };
+    let target = [TransferTarget { path: "/a.txt".into(), is_directory: false }];
+    transfer::copy_remote(&c.pool, &one, &target, &two, "/", ConflictPolicy::Replace, quiet()).await.unwrap();
+    assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "precious");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_file_with_a_telling_name_fails_at_once() {
+    let root = tempfile::tempdir().unwrap();
+    let port = start_server(root.path()).await;
+    let (c, w, s) = (client(true), watcher(), server_cfg(port, PASSWORD));
+    // Read as a sign of a dropped connection, "channel" meant two minutes of retries
+    let open = w.open_remote_file(&c.pool, &s, "/channels.db", None);
+    let result = tokio::time::timeout(Duration::from_secs(5), open).await.expect("kept trying");
+    assert!(result.is_err());
+}
+
+/// The user reads the fingerprint for longer than a server gets to answer.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "takes 17 seconds"]
+async fn thinking_about_the_host_key_is_not_a_timeout() {
+    let root = tempfile::tempdir().unwrap();
+    let port = start_server(root.path()).await;
+    let c = client_that_thinks(true, Duration::from_secs(17));
+    c.pool.list(&server_cfg(port, PASSWORD), "/").await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_downloads_of_one_name_at_once_do_not_mix() {
+    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(one.path().join("backup.sql"), vec![1u8; 9_000_000]).unwrap();
+    std::fs::write(two.path().join("backup.sql"), vec![2u8; 9_000_000]).unwrap();
+    let c = client(true);
+    let (a, b) = (server_cfg(start_server(one.path()).await, PASSWORD), server_cfg(start_server(two.path()).await, PASSWORD));
+    let dest = tempfile::tempdir().unwrap();
+    let into = to_display_path(dest.path());
+    let target = [TransferTarget { path: "/backup.sql".into(), is_directory: false }];
+    let (x, y) = tokio::join!(
+        transfer::download_to(&c.pool, &a, &target, &into, ConflictPolicy::Replace, quiet()),
+        transfer::download_to(&c.pool, &b, &target, &into, ConflictPolicy::Replace, quiet()),
+    );
+    x.unwrap();
+    y.unwrap();
+    let mut firsts = Vec::new();
+    for name in ["backup.sql", "backup (2).sql"] {
+        let data = std::fs::read(dest.path().join(name)).unwrap();
+        assert!(data.len() == 9_000_000 && data.iter().all(|b| *b == data[0]), "{name} is a mix of both");
+        firsts.push(data[0]);
+    }
+    firsts.sort();
+    assert_eq!(firsts, [1, 2]);
+    // Done and gone: the next one may replace it
+    assert_eq!(local_fs::conflicts(&into, &["other.sql".into()]), Vec::<String>::new());
+}
+
+/// Worded by the OS in the user's language, so it has to be recognised without reading it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_is_not_there_is_worth_another_try() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let c = client(true);
+    let err = c.pool.list(&server_cfg(closed, PASSWORD), "/").await.unwrap_err();
+    let ssh = err.downcast_ref::<ownssh::ssh::SshError>().expect("typed error");
+    assert!(ssh.unreachable, "{ssh}");
+
+    let root = tempfile::tempdir().unwrap();
+    let port = start_server(root.path()).await;
+    let err = c.pool.list(&server_cfg(port, "wrong"), "/").await.unwrap_err();
+    assert!(!err.downcast_ref::<ownssh::ssh::SshError>().unwrap().unreachable, "a wrong password stays wrong");
 }

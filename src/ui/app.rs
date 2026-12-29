@@ -2,6 +2,7 @@
 //! right, and whatever modal is open on top.
 
 use super::dialogs::{FormResult, HostKeyPrompt, ServerForm, SettingsDialog, SettingsOutcome, SyncOutcome, SyncSettings};
+use super::edits::Edits;
 use super::file_pane::{self, Backend, FilePane, PaneDrag};
 use super::layout::{Dir, Id, Layout, Leaf, Node, Tab, TabKind, TabSpec};
 use super::server_order::ServerOrder;
@@ -158,6 +159,8 @@ pub struct OwnSshApp {
     settings: Option<SettingsDialog>,
     host_keys: VecDeque<HostKeyPrompt>,
     confirm_delete: Option<ServerConfig>,
+    /// Asked to quit with edits that were not uploaded; true once told to go ahead.
+    quitting: Option<bool>,
     picked_tx: Sender<Picked>,
     picked_rx: Receiver<Picked>,
     startup_error: Option<String>,
@@ -202,6 +205,7 @@ impl OwnSshApp {
             settings: None,
             host_keys: VecDeque::new(),
             confirm_delete: None,
+            quitting: None,
             picked_tx,
             picked_rx,
             startup_error,
@@ -328,11 +332,9 @@ impl OwnSshApp {
                 }
                 UiEvent::ServersChanged => self.reload_servers(),
                 UiEvent::FileChanged { local_path, remote_path, server } => {
-                    for c in self.contents.values_mut() {
-                        if let Content::Files(f) = c {
-                            f.push_notice(local_path.clone(), remote_path.clone(), server.clone());
-                        }
-                    }
+                    // Sent with the login of today, should it have changed since the file was opened
+                    let server = self.server(&server.id).unwrap_or(server);
+                    Edits::of(ctx).saved(local_path, remote_path, server);
                 }
             }
         }
@@ -645,13 +647,17 @@ impl OwnSshApp {
         self.tab_bar(ui, leaf, bar, active_pane);
 
         // Body
+        let dialog_open = self.dialog_open();
         let active_tab = leaf.tabs.iter().find(|t| Some(t.id) == leaf.active);
-        let mut child = ui.new_child(UiBuilder::new().max_rect(body).layout(EguiLayout::top_down(Align::Min)));
+        // The salt matters: without it what is in one pane has the same ids as what is in
+        // the next. Two terminals side by side would both have the keyboard, and every
+        // command typed into one would run on both servers.
+        let body_ui = UiBuilder::new().id_salt(("pane-body", leaf.id, leaf.active)).max_rect(body);
+        let mut child = ui.new_child(body_ui.layout(EguiLayout::top_down(Align::Min)));
         child.set_clip_rect(body.intersect(ui.clip_rect()));
         match active_tab {
             Some(tab) => match self.contents.get_mut(&tab.id) {
                 Some(Content::Term(t)) => {
-                    let dialog_open = self.form.is_some() || self.sync.is_some() || self.settings.is_some() || !self.host_keys.is_empty();
                     t.show(&mut child, active_pane, !dialog_open);
                 }
                 Some(Content::Files(f)) => f.show(&mut child),
@@ -709,7 +715,10 @@ impl OwnSshApp {
         let controls_w = if chrome.is_some_and(|c| bar.right() >= c.rect.right() - 0.5) { 3.0 * WINDOW_BUTTON_W } else { 0.0 };
         let buttons_w = 3.0 * 28.0 + 8.0 + controls_w;
         let strip = Rect::from_min_max(bar.min, Pos2::new(bar.right() - buttons_w, bar.bottom()));
-        let tab_w = (180.0_f32).min((strip.width() / leaf.tabs.len().max(1) as f32).max(80.0));
+        // However many there are, they stay in their own strip: past its end lie the
+        // pane's buttons and then the next pane, which would get the clicks
+        let tab_w = (strip.width() / leaf.tabs.len().max(1) as f32).clamp(1.0, 180.0);
+        let roomy = tab_w >= 80.0;
 
         let mut rects = vec![];
         for (i, tab) in leaf.tabs.iter().enumerate() {
@@ -754,10 +763,13 @@ impl OwnSshApp {
                     }
                 }
             }
-            paint_tag(ui.painter(), Pos2::new(r.left() + 16.0, r.center().y), color);
+            if tab_w >= 24.0 {
+                paint_tag(ui.painter(), Pos2::new(r.left() + (tab_w / 2.0).min(16.0), r.center().y), color);
+            }
 
             let label = self.tab_label(tab);
-            let text_clip = ui.painter().with_clip_rect(Rect::from_min_max(r.min + Vec2::new(28.0, 0.0), r.max - Vec2::new(64.0, 0.0)));
+            let text_end = if roomy { 64.0 } else { 4.0 };
+            let text_clip = ui.painter().with_clip_rect(Rect::from_min_max(r.min + Vec2::new(28.0, 0.0), r.max - Vec2::new(text_end, 0.0)));
             text_clip.text(
                 Pos2::new(r.left() + 28.0, r.center().y),
                 Align2::LEFT_CENTER,
@@ -765,25 +777,28 @@ impl OwnSshApp {
                 FontId::proportional(FONT_BODY),
                 if is_active { TEXT } else { TEXT_MID },
             );
-            ui.painter().text(
-                Pos2::new(r.right() - 30.0, r.center().y),
-                Align2::RIGHT_CENTER,
-                tab.kind.label(),
-                FontId::proportional(FONT_META),
-                TEXT_DIM,
-            );
+            // A narrow tab is all handle; it closes from its menu or with the middle button
+            if roomy {
+                ui.painter().text(
+                    Pos2::new(r.right() - 30.0, r.center().y),
+                    Align2::RIGHT_CENTER,
+                    tab.kind.label(),
+                    FontId::proportional(FONT_META),
+                    TEXT_DIM,
+                );
 
-            let close = Rect::from_center_size(Pos2::new(r.right() - 16.0, r.center().y), Vec2::splat(20.0));
-            let close_resp = ui.interact(close, egui::Id::new(("tab-close", tab.id)), Sense::click());
-            if resp.hovered() || is_active {
-                if close_resp.hovered() {
-                    ui.painter().rect_filled(close, R_SMALL, SURFACE2);
+                let close = Rect::from_center_size(Pos2::new(r.right() - 16.0, r.center().y), Vec2::splat(20.0));
+                let close_resp = ui.interact(close, egui::Id::new(("tab-close", tab.id)), Sense::click());
+                if resp.hovered() || is_active {
+                    if close_resp.hovered() {
+                        ui.painter().rect_filled(close, R_SMALL, SURFACE2);
+                    }
+                    paint_icon(ui.painter(), close.shrink(5.0), Icon::Close, if close_resp.hovered() { TEXT } else { TEXT_DIM });
                 }
-                paint_icon(ui.painter(), close.shrink(5.0), Icon::Close, if close_resp.hovered() { TEXT } else { TEXT_DIM });
-            }
-            if close_resp.clicked() {
-                self.actions.push(Action::CloseTab(leaf.id, tab.id));
-                continue;
+                if close_resp.clicked() {
+                    self.actions.push(Action::CloseTab(leaf.id, tab.id));
+                    continue;
+                }
             }
             if resp.clicked() || resp.middle_clicked() {
                 if resp.middle_clicked() {
@@ -954,10 +969,49 @@ impl OwnSshApp {
 
     // ---- Per-frame handling ----
 
+    /// Something is asked or edited on top of the panes, and typing belongs to it.
+    fn dialog_open(&self) -> bool {
+        self.form.is_some()
+            || self.sync.is_some()
+            || self.settings.is_some()
+            || !self.host_keys.is_empty()
+            || self.confirm_delete.is_some()
+            || self.startup_error.is_some()
+            || self.quitting == Some(false)
+            || self.visible_files().any(FilePane::is_asking)
+    }
+
+    /// The file panes on screen, in any window.
+    fn visible_files(&self) -> impl Iterator<Item = &FilePane> {
+        self.layouts().flat_map(|l| l.root.leaves()).filter_map(|leaf| match self.contents.get(&leaf.active?) {
+            Some(Content::Files(f)) => Some(f),
+            _ => None,
+        })
+    }
+
+    /// Edited files of servers no file pane on screen belongs to: the offer to send
+    /// them back has to be somewhere.
+    fn stray_edits(&mut self, ui: &mut egui::Ui) {
+        let edits = Edits::of(ui.ctx());
+        let shown: Vec<String> = self.visible_files().filter_map(|f| f.server()).map(|s| s.id.clone()).collect();
+        let stray = |e: &super::edits::Edit| !shown.contains(&e.server.id);
+        if edits.list().iter().any(stray) {
+            egui::Panel::top("stray-edits").frame(egui::Frame::new().fill(BG3)).show(ui, |ui| edits.show(ui, &self.core, stray));
+        }
+    }
+
+    /// Closing the window with edits that never reached their server asks first.
+    fn hold_quit(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && self.quitting != Some(true) && !Edits::of(ctx).list().is_empty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.quitting = Some(false);
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         // Ctrl/Cmd+Shift+E — open the companion view of the active tab to the right
         let pressed = ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::E));
-        if !pressed {
+        if !pressed || self.dialog_open() {
             return;
         }
         let Some(tab) = self.layout.active_tab().cloned() else { return };
@@ -1031,13 +1085,15 @@ impl OwnSshApp {
                 FormResult::Open => {}
                 FormResult::Cancel => self.form = None,
                 FormResult::Save(server) | FormResult::SaveAndConnect(server) => {
-                    self.form = None;
                     match self.core.vault.save_server(&server) {
-                        Ok(_) if connect => {
-                            let pane = self.layout.active_pane;
-                            self.actions.push(Action::OpenServerTab { pane, server_id: server.id.clone(), kind: TabKind::Terminal });
+                        Ok(_) => {
+                            self.form = None;
+                            if connect {
+                                let pane = self.layout.active_pane;
+                                self.actions.push(Action::OpenServerTab { pane, server_id: server.id.clone(), kind: TabKind::Terminal });
+                            }
                         }
-                        Ok(_) => {}
+                        // The form stays, with everything that was typed into it
                         Err(e) => self.startup_error = Some(format!("Could not save the server: {e:#}")),
                     }
                     self.reload_servers();
@@ -1091,7 +1147,9 @@ impl OwnSshApp {
             match answer {
                 Some(true) => {
                     self.confirm_delete = None;
-                    let _ = self.core.vault.delete_server(&server.id);
+                    if let Err(e) = self.core.vault.delete_server(&server.id) {
+                        self.startup_error = Some(format!("Could not delete the server: {e:#}"));
+                    }
                     self.reload_servers();
                     self.core.schedule_sync(2000);
                 }
@@ -1100,7 +1158,44 @@ impl OwnSshApp {
             }
         }
 
-        // Host key decisions block their connection until answered
+        if self.quitting == Some(false) {
+            let left = Edits::of(ctx).list();
+            // The last of them went out while the question was on screen
+            let mut answer = left.is_empty().then_some(false);
+            Dialog::new("Changes not uploaded", 420.0).show(ctx, |ui| {
+                ui.label(if left.len() == 1 { "This file was changed here and not sent back:" } else { "These files were changed here and not sent back:" });
+                for e in left.iter().take(6) {
+                    ui.add(egui::Label::new(RichText::new(format!("{} on {}", e.remote, e.server.name)).monospace().color(TEXT_MID)).truncate());
+                }
+                if left.len() > 6 {
+                    ui.label(RichText::new(format!("…and {} more", left.len() - 6)).color(TEXT_DIM));
+                }
+                ui.label(
+                    RichText::new(format!("If you quit now, the changed copies stay in {}", crate::file_watcher::temp_dir().display())).color(TEXT_DIM).size(FONT_META),
+                );
+                ui.add_space(16.0);
+                footer(ui, |ui| {
+                    if ui.add(primary("Go back")).clicked() {
+                        answer = Some(false);
+                    }
+                    if ui.button("Quit anyway").clicked() {
+                        answer = Some(true);
+                    }
+                });
+            });
+            match answer {
+                Some(true) => {
+                    self.quitting = Some(true);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Some(false) => self.quitting = None,
+                None => {}
+            }
+        }
+
+        // Host key decisions block their connection until answered. One nobody waits for
+        // any more — the connection gave up — has nothing left to decide.
+        self.host_keys.retain(|p| p.is_awaited());
         if let Some(prompt) = self.host_keys.front_mut() {
             if prompt.show(ctx) {
                 self.host_keys.pop_front();
@@ -1160,6 +1255,12 @@ impl OwnSshApp {
         }
     }
 
+    /// Shows `session` in a terminal tab instead of connecting to its server (tests).
+    pub fn attach_session(&mut self, tab: Id, session: crate::terminal::TerminalSession, ctx: &egui::Context) {
+        let server = self.layout.root.tabs().iter().find(|t| t.id == tab).and_then(|t| self.server(&t.server_id)).unwrap_or_default();
+        self.contents.insert(tab, Content::Term(TerminalView::with_session(self.core.clone(), server, ctx, session)));
+    }
+
     /// The file pane shown by a tab, if it is one.
     pub fn file_pane(&self, tab: Id) -> Option<&FilePane> {
         match self.contents.get(&tab)? {
@@ -1192,6 +1293,13 @@ impl OwnSshApp {
         let ctx = ui.ctx().clone();
         self.pump_events(&ctx);
         self.sync_contents(&ctx);
+        // Those not on screen too: what they started waits for answers as well
+        for c in self.contents.values_mut() {
+            if let Content::Files(f) = c {
+                f.tick();
+            }
+        }
+        self.hold_quit(&ctx);
         self.handle_shortcuts(&ctx);
         self.tab_hits.clear();
         self.drag_hover_seen = None;
@@ -1211,6 +1319,7 @@ impl OwnSshApp {
                 sidebar::show(ui, &mut self.sidebar, &self.servers, &self.order, &mut side_actions);
             });
         self.handle_sidebar(&ctx, side_actions);
+        self.stray_edits(ui);
 
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BG)).show(ui, |ui| {
             let rect = ui.available_rect_before_wrap();

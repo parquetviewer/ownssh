@@ -41,6 +41,7 @@ impl Harness {
         root.inner_rect = Some(Rect::from_min_size(Pos2::new(100.0, 100.0), egui::vec2(1280.0, 800.0)));
         let app = &mut self.app;
         let mut out = self.ctx.run_ui(input, |ui| app.draw(ui));
+        no_shared_ids(&out);
         out.textures_delta.clear();
     }
 
@@ -65,6 +66,17 @@ impl Harness {
         self.mv(to.0, to.1);
         self.button(to.0, to.1, false);
         self.mv(to.0, to.1);
+    }
+}
+
+/// egui writes a warning on the screen when two widgets have one id. They then share
+/// their state too: the keyboard of two terminals, the place in two lists.
+fn no_shared_ids(out: &egui::FullOutput) {
+    for s in &out.shapes {
+        if let egui::Shape::Text(t) = &s.shape {
+            let text = t.galley.text();
+            assert!(!text.contains(" use of "), "{text}");
+        }
     }
 }
 
@@ -222,6 +234,7 @@ impl Harness {
         root.native_pixels_per_point = Some(1.0);
         let app = &mut self.app;
         let mut out = self.ctx.run_ui(input, |ui| app.draw(ui));
+        no_shared_ids(&out);
         out.textures_delta.clear();
     }
 }
@@ -540,4 +553,250 @@ fn create_and_connect_opens_a_terminal_on_the_new_server() {
     let id = h.app.servers()[0].id.clone();
     let tabs: Vec<_> = h.app.layout().root.tabs().iter().map(|t| (t.server_id.clone(), t.kind)).collect();
     assert_eq!(tabs, [(id, ownssh::ui::layout::TabKind::Terminal)]);
+}
+
+// ---- Questions and names being typed in a file pane ----
+
+impl Harness {
+    fn key(&mut self, key: egui::Key) {
+        let press = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        self.frame(vec![press(true)]);
+        self.frame(vec![press(false)]);
+    }
+
+    /// Frames until the background has caught up with what was asked of it.
+    fn settle(&mut self) {
+        for _ in 0..30 {
+            self.frame(vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Clicks through the middle of the screen until `done`, the way to a dialog's button.
+    fn find_button(&mut self, xs: std::ops::Range<i32>, ys: std::ops::Range<i32>, done: impl Fn(&Harness) -> bool) -> bool {
+        for y in ys.step_by(8) {
+            for x in xs.clone().step_by(20) {
+                self.click_with(x as f32, y as f32, Modifiers::NONE);
+                if done(self) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+#[test]
+fn a_name_field_lets_go_of_the_keyboard() {
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (_tab, ys, order) = folder_of_five(&mut h, dir.path());
+    h.click_with(700.0, ys[0], Modifiers::NONE);
+    h.key(egui::Key::F2);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    // Changed their mind: another row, then keys meant for something else
+    h.click_with(700.0, ys[3], Modifiers::NONE);
+    h.type_text("ls");
+    h.enter();
+    h.settle();
+    assert!(dir.path().join(&order[0]).exists(), "typing elsewhere renamed the file");
+
+    // And it still renames when that is what is wanted
+    h.click_with(700.0, ys[1], Modifiers::NONE);
+    h.key(egui::Key::F2);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    h.type_text("2");
+    h.enter();
+    h.settle();
+    assert!(!dir.path().join(&order[1]).exists(), "Enter in the field should rename");
+}
+
+#[test]
+fn a_question_about_deleting_blocks_the_pane_behind_it() {
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (tab, ys, order) = folder_of_five(&mut h, dir.path());
+    std::fs::create_dir(dir.path().join("inner")).unwrap();
+    h.click_with(700.0, ys[2], Modifiers::NONE);
+    h.key(egui::Key::Delete);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(h.app.file_pane(tab).unwrap().is_asking());
+
+    // Neither a click beside the dialog nor a key reaches the list
+    h.click_with(400.0, ys[0], Modifiers::NONE);
+    assert_eq!(h.app.file_pane(tab).unwrap().selected_names(), [order[2].clone()]);
+    let before = h.app.file_pane(tab).unwrap().current_dir().map(str::to_string);
+    h.key(egui::Key::Backspace);
+    h.settle();
+    assert_eq!(h.app.file_pane(tab).unwrap().current_dir().map(str::to_string), before, "went up a folder under the question");
+
+    // The dialog is still in front and still answers
+    let id = egui::Id::new(("delete", h.app.file_pane(tab).unwrap().uid));
+    let r = h.ctx.memory(|m| m.area_rect(id)).expect("the dialog");
+    let gone = |h: &Harness| !h.app.file_pane(tab).unwrap().is_asking();
+    // From the left, so Cancel comes before Delete
+    let found = h.find_button(r.left() as i32 + 10..r.right() as i32 - 10, r.bottom() as i32 - 44..r.bottom() as i32 - 20, gone);
+    assert!(found, "no button answered in {r:?}");
+    h.settle();
+    assert!(dir.path().join(&order[2]).exists());
+}
+
+#[test]
+fn a_failed_rename_says_so() {
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (tab, ys, order) = folder_of_five(&mut h, dir.path());
+    h.click_with(700.0, ys[0], Modifiers::NONE);
+    h.key(egui::Key::F2);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    h.frame(vec![Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }]);
+    h.type_text(&order[1]);
+    h.enter();
+    h.settle();
+    let (a, b) = (dir.path().join(&order[0]), dir.path().join(&order[1]));
+    assert_eq!(std::fs::read_to_string(a).unwrap(), order[0]);
+    assert_eq!(std::fs::read_to_string(b).unwrap(), order[1], "the other file was replaced");
+    let said = h.app.file_pane(tab).unwrap().error().to_string();
+    assert!(said.contains("already exists"), "the reason was lost: {said:?}");
+    // One line of it over the list, which stays where it can be used
+    h.click_with(700.0, ys[3] + 30.0, Modifiers::NONE);
+    assert!(!h.app.file_pane(tab).unwrap().selected_names().is_empty(), "the message pushed the files out");
+}
+
+#[test]
+fn a_pane_that_could_not_open_its_folder_tries_again() {
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let late = dir.path().join("late");
+    let pane = h.app.layout().active_pane;
+    let tab = h.app.layout_mut().open_tab(pane, TabSpec::Local(Some(ownssh::local_fs::to_display_path(&late))));
+    h.settle();
+    assert_eq!(h.app.file_pane(tab).unwrap().current_dir(), None);
+    std::fs::create_dir(&late).unwrap();
+    // Refresh sits right of the up arrow, under the tab bar
+    let open = |h: &Harness| h.app.file_pane(tab).unwrap().current_dir().is_some();
+    h.find_button(250..330, 45..70, open);
+    h.settle();
+    assert!(open(&h), "Refresh did nothing");
+}
+
+#[test]
+fn an_edit_is_on_offer_without_a_file_pane_of_its_server() {
+    use ownssh::ui::edits::Edits;
+    let mut h = Harness::new();
+    let id = add_server(&mut h, "prod");
+    let server = h.app.servers().iter().find(|s| s.id == id).unwrap().clone();
+    h.frame(vec![]);
+    let edits = Edits::of(&h.ctx);
+    edits.saved("/nowhere/config.py".into(), "/srv/config.py".into(), server);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let dismissed = |_: &Harness| edits.list().is_empty();
+    assert!(h.find_button(1200..1275, 6..30, dismissed), "nothing on screen offers the edit");
+}
+
+#[test]
+fn many_tabs_stay_in_their_own_pane() {
+    let mut h = Harness::new();
+    let (p1, p2, ..) = two_panes(&mut h);
+    let spec = || TabSpec::Local(Some(ownssh::local_fs::to_display_path(&std::env::temp_dir())));
+    for _ in 0..12 {
+        h.app.layout_mut().open_tab(p1, spec());
+    }
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    let front = h.app.layout().leaf(p2).unwrap().active;
+    let left = h.app.layout().leaf(p1).unwrap().active;
+    // Along the empty part of the right pane's tab bar
+    for x in [960.0, 1020.0, 1080.0, 1140.0] {
+        h.click_with(x, 16.0, Modifiers::NONE);
+    }
+    assert_eq!(h.app.layout().leaf(p2).unwrap().active, front);
+    assert_eq!(h.app.layout().leaf(p1).unwrap().active, left, "a tab of the left pane was under the right one");
+}
+
+// ---- Two of a kind side by side ----
+
+/// A terminal tab that is connected to nothing, and what has been typed into it.
+fn fake_terminal(h: &mut Harness, tab: u64) -> std::sync::Arc<std::sync::Mutex<String>> {
+    let typed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let far = typed.clone();
+    let size = ownssh::types::TerminalSize { cols: 80, rows: 24 };
+    let session = ownssh::terminal::TerminalSession::wired_to(size, std::sync::Arc::new(|| {}), move |bytes| {
+        far.lock().unwrap().push_str(&String::from_utf8_lossy(&bytes));
+    });
+    let ctx = h.ctx.clone();
+    h.app.attach_session(tab, session, &ctx);
+    typed
+}
+
+#[test]
+fn what_is_typed_goes_to_one_terminal_only() {
+    let mut h = Harness::new();
+    let id = add_server(&mut h, "prod");
+    let p1 = h.app.layout().active_pane;
+    let t1 = h.app.layout_mut().open_tab(p1, TabSpec::Terminal(id.clone()));
+    let left = fake_terminal(&mut h, t1);
+    let t2 = h.app.layout_mut().split_and_open(p1, Dir::H, TabSpec::Terminal(id));
+    let right = fake_terminal(&mut h, t2);
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    let now = |h: &mut Harness| {
+        h.settle();
+        (left.lock().unwrap().clone(), right.lock().unwrap().clone())
+    };
+
+    h.click_with(450.0, 400.0, Modifiers::NONE);
+    h.type_text("ls");
+    h.enter();
+    assert_eq!(now(&mut h), ("ls\r".into(), "".into()));
+    h.click_with(1000.0, 400.0, Modifiers::NONE);
+    h.type_text("pwd");
+    assert_eq!(now(&mut h), ("ls\r".into(), "pwd".into()));
+
+    // And to neither of them while there is a dialog on top
+    h.app.new_server();
+    h.frame(vec![]);
+    h.type_text("secret");
+    h.key(egui::Key::Tab);
+    assert_eq!(now(&mut h), ("ls\r".into(), "pwd".into()));
+}
+
+#[test]
+fn scrolling_one_list_leaves_the_other_where_it_is() {
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..200 {
+        std::fs::write(dir.path().join(format!("{i:03}")), "").unwrap();
+    }
+    let spec = || TabSpec::Local(Some(ownssh::local_fs::to_display_path(dir.path())));
+    let p1 = h.app.layout().active_pane;
+    let t1 = h.app.layout_mut().open_tab(p1, spec());
+    let t2 = h.app.layout_mut().split_and_open(p1, Dir::H, spec());
+    h.settle();
+    let row = |h: &mut Harness, x: f32, tab: u64| {
+        h.click_with(x, 300.0, Modifiers::NONE);
+        h.app.file_pane(tab).unwrap().selected_names().concat()
+    };
+    let (left, right) = (row(&mut h, 450.0, t1), row(&mut h, 1000.0, t2));
+    assert!(!left.is_empty() && left == right, "{left:?} {right:?}");
+
+    h.mv(450.0, 300.0);
+    let turn = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -600.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    };
+    h.frame(vec![turn]);
+    h.settle();
+    assert_ne!(row(&mut h, 450.0, t1), left, "the list did not scroll");
+    assert_eq!(row(&mut h, 1000.0, t2), right, "the other list scrolled along");
 }

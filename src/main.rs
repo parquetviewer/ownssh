@@ -70,7 +70,8 @@ fn main() -> eframe::Result {
         }),
     )?;
 
-    drop(runtime);
+    // Not a plain drop: that waits for file work that is still running, however long
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
     ownssh::log_info!("OwnSSH closed (pid {})", std::process::id());
     Ok(())
 }

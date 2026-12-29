@@ -178,6 +178,18 @@ impl Drop for TerminalSession {
     }
 }
 
+/// `dir` as one word for the shell. A leading `~` stays outside the quotes, where the
+/// shell still takes it for the home folder.
+fn shell_path(dir: &str) -> String {
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    match dir.strip_prefix("~/") {
+        _ if dir == "~" => "~".into(),
+        Some("") => "~/".into(),
+        Some(rest) => format!("~/{}", quote(rest)),
+        None => quote(dir),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
     core: Arc<Core>,
@@ -221,8 +233,7 @@ async fn run(
     // Optional per-server start directory. `clear` hides the cd itself, and a
     // failing cd stays visible because of the &&.
     if let Some(dir) = server.initial_dir() {
-        let quoted = dir.replace('\'', "'\\''");
-        channel.data(format!("cd '{quoted}' && clear\r").as_bytes()).await?;
+        channel.data(format!("cd {} && clear\r", shell_path(dir)).as_bytes()).await?;
     }
 
     let mut parser: Processor = Processor::new();
@@ -262,6 +273,11 @@ impl TerminalSession {
     /// A session with no connection behind it, for previews and tests: it is
     /// "connected" at once and shows whatever is fed to it.
     pub fn detached(size: TerminalSize, wake: Arc<dyn Fn() + Send + Sync>) -> TerminalSession {
+        Self::wired_to(size, wake, |_| {})
+    }
+
+    /// The same, with what is typed into it handed to `far_end`.
+    pub fn wired_to(size: TerminalSize, wake: Arc<dyn Fn() + Send + Sync>, mut far_end: impl FnMut(Vec<u8>) + Send + 'static) -> TerminalSession {
         let (tx, mut rx) = unbounded_channel();
         let listener = Listener { tx: tx.clone(), wake };
         let term = Arc::new(Mutex::new(Term::new(
@@ -269,12 +285,13 @@ impl TerminalSession {
             &Dims { cols: size.cols as usize, lines: size.rows as usize },
             listener,
         )));
-        // Nothing listens on the far end; keep the channel open so sends do not fail
         let resizable = term.clone();
         std::thread::spawn(move || {
             while let Some(cmd) = rx.blocking_recv() {
-                if let TermCmd::Resize(s) = cmd {
-                    resizable.lock().unwrap().resize(Dims { cols: s.cols as usize, lines: s.rows as usize });
+                match cmd {
+                    TermCmd::Resize(s) => resizable.lock().unwrap().resize(Dims { cols: s.cols as usize, lines: s.rows as usize }),
+                    TermCmd::Input(bytes) => far_end(bytes),
+                    TermCmd::Close => {}
                 }
             }
         });
@@ -306,6 +323,14 @@ mod tests {
 
     fn session(cols: u16, rows: u16) -> TerminalSession {
         TerminalSession::detached(TerminalSize { cols, rows }, Arc::new(|| {}))
+    }
+
+    #[test]
+    fn a_start_folder_under_home_is_still_expanded_by_the_shell() {
+        assert_eq!(shell_path("/srv/my app"), "'/srv/my app'");
+        assert_eq!(shell_path("~"), "~");
+        assert_eq!(shell_path("~/bots/it's"), "~/'bots/it'\\''s'");
+        assert_eq!(shell_path("/a; rm -rf ~"), "'/a; rm -rf ~'");
     }
 
     /// The bar of an ended session takes rows from the bottom; the last line printed

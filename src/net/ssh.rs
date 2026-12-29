@@ -12,7 +12,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::time::timeout;
 
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -32,11 +32,17 @@ pub struct SshError {
     pub message: String,
     /// Local proxy the failed attempt went through, if any.
     pub proxy: Option<String>,
+    /// The network did not carry the connection there — trying again later may help.
+    pub unreachable: bool,
 }
 
 impl SshError {
     fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
-        SshError { kind, message: message.into(), proxy: None }
+        SshError { kind, message: message.into(), proxy: None, unreachable: false }
+    }
+
+    fn unreachable(message: impl Into<String>) -> Self {
+        SshError { unreachable: true, ..SshError::new(ErrorKind::Other, message) }
     }
 }
 
@@ -67,6 +73,15 @@ pub struct ClientHandler {
     host: String,
     port: u16,
     rejected: Arc<AtomicBool>,
+    question: Arc<Question>,
+}
+
+/// Whether the user is being asked about the host key. That takes as long as it takes,
+/// and must not count towards the time a server has to answer.
+#[derive(Default)]
+struct Question {
+    open: AtomicBool,
+    just_answered: AtomicBool,
 }
 
 impl client::Handler for ClientHandler {
@@ -75,7 +90,12 @@ impl client::Handler for ClientHandler {
     async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
         // Same format OpenSSH prints: SHA256:<base64 without padding>
         let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
+        let asked = Instant::now();
+        self.question.open.store(true, Ordering::SeqCst);
         let trusted = self.hosts.verify(&self.host, self.port, &fingerprint).await;
+        // A key that is already known answers itself, and earns no extra time
+        self.question.just_answered.store(asked.elapsed() > Duration::from_millis(500), Ordering::SeqCst);
+        self.question.open.store(false, Ordering::SeqCst);
         if !trusted {
             self.rejected.store(true, Ordering::SeqCst);
         }
@@ -109,7 +129,7 @@ fn client_config() -> Arc<client::Config> {
 pub async fn connect(server: &ServerConfig, hosts: Arc<KnownHosts>) -> Result<Connection, SshError> {
     let route = proxy::open_route(&server.host, server.port, server.no_proxy)
         .await
-        .map_err(|e| SshError { kind: ErrorKind::Other, message: format!("{e:#}"), proxy: Some(proxy::label()) })?;
+        .map_err(|e| SshError { proxy: Some(proxy::label()), ..SshError::new(ErrorKind::Other, format!("{e:#}")) })?;
     let via = route.proxy.clone();
 
     let result = handshake(server, hosts, route).await;
@@ -124,11 +144,13 @@ pub async fn connect(server: &ServerConfig, hosts: Arc<KnownHosts>) -> Result<Co
 
 async fn handshake(server: &ServerConfig, hosts: Arc<KnownHosts>, route: proxy::Route) -> Result<Connection, SshError> {
     let rejected = Arc::new(AtomicBool::new(false));
+    let question = Arc::new(Question::default());
     let handler = ClientHandler {
         hosts,
         host: server.host.clone(),
         port: server.port,
         rejected: rejected.clone(),
+        question: question.clone(),
     };
 
     let connecting = async {
@@ -137,18 +159,27 @@ async fn handshake(server: &ServerConfig, hosts: Arc<KnownHosts>, route: proxy::
             None => {
                 let socket = tokio::net::TcpStream::connect((server.host.as_str(), server.port))
                     .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    .map_err(anyhow::Error::from)?;
                 let _ = socket.set_nodelay(true);
                 client::connect_stream(client_config(), socket, handler).await
             }
         }
     };
 
-    let mut handle = match timeout(READY_TIMEOUT, connecting).await {
-        Err(_) => return Err(SshError::new(ErrorKind::Other, "Timed out while waiting for handshake")),
+    tokio::pin!(connecting);
+    let outcome = loop {
+        match timeout(READY_TIMEOUT, &mut connecting).await {
+            Err(_) if question.open.load(Ordering::SeqCst) || question.just_answered.swap(false, Ordering::SeqCst) => {}
+            other => break other,
+        }
+    };
+    let mut handle = match outcome {
+        Err(_) => return Err(SshError::unreachable("Timed out while waiting for handshake")),
         Ok(Err(e)) => {
             return Err(if rejected.load(Ordering::SeqCst) {
                 SshError::new(ErrorKind::HostKey, "Host key verification failed")
+            } else if is_network_error(&e) {
+                SshError::unreachable(describe(&e))
             } else {
                 SshError::new(ErrorKind::Other, describe(&e))
             });
@@ -165,13 +196,27 @@ fn describe(err: &anyhow::Error) -> String {
     format!("{err:#}")
 }
 
+/// The connection broke or was never made, as opposed to two sides that do not agree.
+fn is_network_error(err: &anyhow::Error) -> bool {
+    err.is::<std::io::Error>() || err.downcast_ref::<russh::Error>().is_some_and(link_broke)
+}
+
+fn link_broke(err: &russh::Error) -> bool {
+    use russh::Error::*;
+    matches!(err, IO(_) | HUP | Disconnect | ConnectionTimeout | KeepaliveTimeout | SendError | RecvError)
+}
+
+/// A failure while logging in that is not an answer about the credentials.
+fn wire(err: russh::Error) -> SshError {
+    SshError { unreachable: link_broke(&err), ..SshError::new(ErrorKind::Other, err.to_string()) }
+}
+
 fn auth_failed(what: &str) -> SshError {
     SshError::new(ErrorKind::Auth, format!("Authentication failed ({what})"))
 }
 
 async fn authenticate(handle: &mut client::Handle<ClientHandler>, server: &ServerConfig) -> Result<(), SshError> {
     let user = server.username.clone();
-    let wire = |e: russh::Error| SshError::new(ErrorKind::Other, e.to_string());
 
     match server.auth_type {
         AuthType::Password if server.password.as_deref().is_some_and(|p| !p.is_empty()) => {
@@ -220,7 +265,6 @@ async fn keyboard_interactive(
     user: &str,
     password: &str,
 ) -> Result<bool, SshError> {
-    let wire = |e: russh::Error| SshError::new(ErrorKind::Other, e.to_string());
     let mut reply = handle.authenticate_keyboard_interactive_start(user, None).await.map_err(wire)?;
     // A server may ask a few times (password, then a confirmation); answer each
     // prompt with the password, but do not loop forever on one that never accepts.

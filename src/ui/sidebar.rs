@@ -156,7 +156,9 @@ fn card(ui: &mut egui::Ui, rect: egui::Rect, s: &ServerConfig, pinned: bool, cur
         }
     }
 
-    if resp.clicked_by(PointerButton::Primary) && !on_button {
+    // Each click of a double click counts as one; the second must not open another session
+    let again = resp.double_clicked() || resp.triple_clicked();
+    if resp.clicked_by(PointerButton::Primary) && !again && !on_button {
         actions.push(SidebarAction::OpenTerminal(s.id.clone()));
     }
     if resp.drag_started() {

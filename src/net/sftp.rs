@@ -6,11 +6,12 @@
 //! file panes and the sync engine are built from.
 
 use crate::known_hosts::KnownHosts;
-use crate::ssh::{self, Connection};
+use crate::ssh::{self, Connection, SshError};
 use crate::types::{AuthType, FileEntry, ServerConfig};
 use anyhow::{Context, Result, anyhow};
+use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::{Config as SftpConfig, SftpSession};
-use russh_sftp::protocol::OpenFlags;
+use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::future::Future;
@@ -28,6 +29,20 @@ const CHUNK: usize = 256 * 1024;
 const S_IFMT: u32 = 0o170000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFLNK: u32 = 0o120000;
+const S_IFREG: u32 = 0o100000;
+
+/// A directory. Not `FileAttributes::is_dir`: that one looks for the directory bit
+/// alone, which sockets and block devices have as well — so a folder with a socket in
+/// it could be neither downloaded nor deleted.
+pub fn is_dir(attrs: &FileAttributes) -> bool {
+    attrs.permissions.unwrap_or(0) & S_IFMT == S_IFDIR
+}
+
+/// A socket, a pipe or a device: something with a name but no contents to copy.
+pub fn is_special(attrs: &FileAttributes) -> bool {
+    // A server that does not say what a thing is most likely means a file
+    !matches!(attrs.permissions.unwrap_or(0) & S_IFMT, 0 | S_IFREG | S_IFDIR | S_IFLNK)
+}
 
 struct Entry {
     conn: Connection,
@@ -91,7 +106,16 @@ pub async fn open_sftp(conn: &Connection) -> Result<Sftp> {
 }
 
 fn looks_like_dropped_connection(err: &anyhow::Error) -> bool {
-    let msg = format!("{err:#}").to_lowercase();
+    // The server answered, so the link is fine, whatever the answer says
+    if let Some(SftpError::Status(s)) = err.downcast_ref::<SftpError>() {
+        return matches!(s.status_code, StatusCode::NoConnection | StatusCode::ConnectionLost);
+    }
+    if err.downcast_ref::<SshError>().is_some_and(|e| e.unreachable) {
+        return true;
+    }
+    // The cause alone: what is wrapped around it names the file, and a file called
+    // `channels.db` is not a channel that closed
+    let msg = err.root_cause().to_string().to_lowercase();
     ["closed", "reset", "broken pipe", "not connected", "timeout", "timed out", "channel", "eof", "disconnect"]
         .iter()
         .any(|p| msg.contains(p))
@@ -99,6 +123,11 @@ fn looks_like_dropped_connection(err: &anyhow::Error) -> bool {
 
 /// A failure that waiting and trying again could fix — the link, not the login.
 fn looks_transient(err: &anyhow::Error) -> bool {
+    // Asked first: the OS words its errors in the user's language, so no list of
+    // English words recognises "connection refused" everywhere
+    if err.downcast_ref::<SshError>().is_some_and(|e| e.unreachable) {
+        return true;
+    }
     let msg = format!("{err:#}").to_lowercase();
     if ["auth", "password", "passphrase", "host key", "permission denied"].iter().any(|p| msg.contains(p)) {
         return false;
@@ -262,6 +291,16 @@ impl SftpPool {
         self.with_sftp(server, |s| async move { Ok(s.canonicalize(".").await?) }).await
     }
 
+    /// `path` with a leading `~` turned into the home folder on that server.
+    pub async fn expand_home(&self, server: &ServerConfig, path: &str) -> Result<String> {
+        let path = path.to_string();
+        self.with_sftp(server, move |s| {
+            let path = path.clone();
+            async move { expand_remote_home(&s, &path).await }
+        })
+        .await
+    }
+
     pub async fn list(&self, server: &ServerConfig, path: &str) -> Result<Vec<FileEntry>> {
         let path = path.to_string();
         self.with_sftp(server, move |s| {
@@ -365,7 +404,7 @@ pub async fn list_dir(sftp: &SftpSession, path: &str) -> Result<Vec<FileEntry>> 
     for entry in entries.iter_mut().filter(|e| e.is_symlink) {
         let full = join_remote(path, &entry.name);
         if let Ok(target) = sftp.metadata(full).await {
-            entry.is_dir = target.is_dir();
+            entry.is_dir = is_dir(&target);
             entry.size = target.len();
         }
     }
@@ -375,6 +414,16 @@ pub async fn list_dir(sftp: &SftpSession, path: &str) -> Result<Vec<FileEntry>> 
 
 pub fn join_remote(dir: &str, name: &str) -> String {
     format!("{}/{}", if dir == "/" { "" } else { dir.trim_end_matches('/') }, name)
+}
+
+/// `~` and `~/bots` as the shell would read them; SFTP itself takes a `~` for a name.
+pub async fn expand_remote_home(sftp: &SftpSession, path: &str) -> Result<String> {
+    if path != "~" && !path.starts_with("~/") {
+        return Ok(path.to_string());
+    }
+    let home = sftp.canonicalize(".").await?;
+    let rest = path[1..].trim_matches('/');
+    Ok(if rest.is_empty() { home } else { join_remote(&home, rest) })
 }
 
 pub fn remote_dirname(p: &str) -> String {
@@ -391,7 +440,7 @@ pub fn remote_base(p: &str) -> String {
 pub async fn remove_entry(sftp: &SftpSession, path: &str) -> Result<()> {
     // symlink_metadata, not metadata: a link to a directory must be unlinked, not walked into
     let meta = sftp.symlink_metadata(path.to_string()).await?;
-    if !meta.is_dir() {
+    if !is_dir(&meta) {
         return Ok(sftp.remove_file(path.to_string()).await?);
     }
     // Iterative post-order walk: children first, then the directory itself
@@ -404,7 +453,7 @@ pub async fn remove_entry(sftp: &SftpSession, path: &str) -> Result<()> {
         stack.push((dir.clone(), true));
         for item in sftp.read_dir(dir.clone()).await? {
             let full = join_remote(&dir, &item.file_name());
-            if item.metadata().is_dir() {
+            if is_dir(&item.metadata()) {
                 stack.push((full, false));
             } else {
                 sftp.remove_file(full).await?;
@@ -428,7 +477,7 @@ pub async fn ensure_remote_dir(sftp: &SftpSession, path: &str) -> Result<()> {
     match sftp.create_dir(path.to_string()).await {
         Ok(()) => Ok(()),
         Err(err) => match sftp.metadata(path.to_string()).await {
-            Ok(m) if m.is_dir() => Ok(()),
+            Ok(m) if is_dir(&m) => Ok(()),
             _ => Err(err.into()),
         },
     }
@@ -439,7 +488,7 @@ pub async fn ensure_remote_path(sftp: &SftpSession, dir: &str) -> Result<()> {
     let mut current = if dir.starts_with('/') { String::new() } else { ".".to_string() };
     for part in dir.split('/').filter(|p| !p.is_empty()) {
         current = if current.is_empty() { format!("/{part}") } else { format!("{current}/{part}") };
-        if sftp.metadata(current.clone()).await.is_ok_and(|m| m.is_dir()) {
+        if sftp.metadata(current.clone()).await.is_ok_and(|m| is_dir(&m)) {
             continue;
         }
         sftp.create_dir(current.clone()).await?;
@@ -669,6 +718,41 @@ mod tests {
         assert_eq!(remote_dirname("/a/b/c"), "/a/b");
         assert_eq!(remote_dirname("/a"), "/");
         assert_eq!(remote_base("/a/b/c/"), "c");
+    }
+
+    #[test]
+    fn only_a_directory_is_a_directory() {
+        let of = |mode: u32| FileAttributes { permissions: Some(mode), ..FileAttributes::empty() };
+        assert!(is_dir(&of(0o040755)) && !is_special(&of(0o040755)));
+        assert!(!is_dir(&of(0o100644)) && !is_special(&of(0o100644)));
+        assert!(!is_dir(&of(0o120777)) && !is_special(&of(0o120777)));
+        // Socket, block device, character device, pipe
+        for mode in [0o140755, 0o060660, 0o020666, 0o010644] {
+            assert!(!is_dir(&of(mode)) && is_special(&of(mode)), "{mode:o}");
+        }
+        assert!(!is_special(&FileAttributes::empty()));
+    }
+
+    fn status(code: StatusCode) -> SftpError {
+        SftpError::Status(russh_sftp::protocol::Status {
+            id: 1,
+            status_code: code,
+            error_message: String::new(),
+            language_tag: String::new(),
+        })
+    }
+
+    #[test]
+    fn a_file_name_does_not_make_a_failure_look_like_a_dropped_link() {
+        let missing = anyhow::Error::from(status(StatusCode::NoSuchFile)).context("cannot open /srv/channels/timeout.db");
+        assert!(!looks_like_dropped_connection(&missing));
+        let local = anyhow::Error::from(std::io::Error::other("denied")).context("cannot write C:/closed/reset.db");
+        assert!(!looks_like_dropped_connection(&local));
+
+        assert!(looks_like_dropped_connection(&anyhow::Error::from(status(StatusCode::ConnectionLost))));
+        let timed_out = std::io::Error::from(SftpError::Timeout);
+        assert!(looks_like_dropped_connection(&anyhow::Error::from(timed_out).context("cannot open /a")));
+        assert!(looks_like_dropped_connection(&anyhow!("SFTP handshake failed: session closed")));
     }
 
     #[test]

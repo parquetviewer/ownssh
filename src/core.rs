@@ -147,6 +147,8 @@ impl Core {
     pub fn shutdown(&self) {
         self.watcher.cleanup_all();
         let pool = self.pool.clone();
-        self.rt.block_on(async move { pool.close_all().await });
+        // A goodbye, not a condition for leaving: with a connection still being made
+        // this would wait for that one, and the window would hang while it does
+        self.rt.block_on(async move { tokio::time::timeout(Duration::from_secs(2), pool.close_all()).await.ok() });
     }
 }

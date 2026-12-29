@@ -67,8 +67,12 @@ impl ServerForm {
         }
     }
 
-    fn port_value(&self) -> u16 {
-        self.port.trim().parse().unwrap_or(22)
+    /// None for something that is not a port. An empty field means the usual one.
+    fn port_value(&self) -> Option<u16> {
+        match self.port.trim() {
+            "" => Some(22),
+            p => p.parse().ok().filter(|p| *p != 0),
+        }
     }
 
     /// Same host, port and user means the same machine — most likely the card was
@@ -85,7 +89,7 @@ impl ServerForm {
             Some(s.id.as_str()) != id
                 && s.host.trim().to_lowercase() == host
                 && s.username.trim() == user
-                && s.port == self.port_value()
+                && Some(s.port) == self.port_value()
         })
     }
 
@@ -115,6 +119,9 @@ impl ServerForm {
                     ui.add(egui::TextEdit::singleline(&mut self.port).desired_width(70.0));
                 });
             });
+            if self.port_value().is_none() {
+                ui.label(RichText::new("The port is a number from 1 to 65535").color(RED).size(FONT_META));
+            }
             if let Some(name) = &dup {
                 ui.label(RichText::new(format!("“{name}” already points at this host, port and user — it may have arrived through sync.")).color(YELLOW).size(FONT_META));
             }
@@ -198,7 +205,7 @@ impl ServerForm {
                     .into_iter()
                     .find(|(text, _)| text.trim().is_empty())
                     .map(|(_, id)| id);
-                let valid = missing.is_none();
+                let valid = missing.is_none() && self.port_value().is_some();
                 if ui.add_enabled(valid, primary(if editing { "Save" } else { "Create" })).clicked() || (enter && valid) {
                     result = FormResult::Save(self.build());
                 }
@@ -296,7 +303,7 @@ impl ServerForm {
             id: self.initial.as_ref().map(|s| s.id.clone()).unwrap_or_else(|| hex::encode(crate::crypto::generate_root_key())[..32].to_string()),
             name: self.name.trim().to_string(),
             host: self.host.trim().to_string(),
-            port: self.port_value(),
+            port: self.port_value().unwrap_or(22),
             username: self.username.trim().to_string(),
             auth_type: self.auth,
             password: (self.auth == AuthType::Password && !self.password.is_empty()).then(|| self.password.clone()),
@@ -828,6 +835,11 @@ impl SyncSettings {
         self.device = core.vault.identity().ok();
     }
 
+    /// The folder in the field is not the one that is saved.
+    fn folder_changed(&self) -> bool {
+        self.state.target.as_ref().is_some_and(|t| t.server_id == self.target_id && t.remote_path != self.remote_path.trim())
+    }
+
     fn save_target(&mut self, core: &Core) {
         let target = (!self.target_id.is_empty()).then(|| SyncTarget {
             server_id: self.target_id.clone(),
@@ -941,7 +953,7 @@ impl SyncSettings {
             );
             gap(ui);
             field_label(ui, "Exchange through");
-            let before = (self.target_id.clone(), self.remote_path.clone());
+            let before = self.target_id.clone();
             egui::ComboBox::from_id_salt("sync-target")
                 .selected_text(servers.iter().find(|s| s.id == self.target_id).map(|s| s.name.clone()).unwrap_or_else(|| "Not syncing".into()))
                 .width(300.0)
@@ -954,7 +966,7 @@ impl SyncSettings {
             gap(ui);
             field_label(ui, "Folder on that server");
             let edit = ui.add(egui::TextEdit::singleline(&mut self.remote_path).desired_width(300.0).font(egui::FontId::monospace(FONT_META)));
-            if self.target_id != before.0 || (edit.lost_focus() && self.remote_path != before.1) {
+            if self.target_id != before || (edit.lost_focus() && self.folder_changed()) {
                 self.save_target(core);
             }
 
@@ -1068,6 +1080,10 @@ impl SyncSettings {
                 None => outcome = if self.from_settings { SyncOutcome::Back } else { SyncOutcome::Close },
             }
         }
+        // Closed with the cursor still in the folder field
+        if matches!(outcome, SyncOutcome::Back | SyncOutcome::Close) && self.folder_changed() {
+            self.save_target(core);
+        }
         outcome
     }
 }
@@ -1080,6 +1096,11 @@ pub struct HostKeyPrompt {
 }
 
 impl HostKeyPrompt {
+    /// The connection is still waiting for the answer.
+    pub fn is_awaited(&self) -> bool {
+        self.reply.as_ref().is_some_and(|r| !r.is_closed())
+    }
+
     /// True once answered.
     pub fn show(&mut self, ctx: &egui::Context) -> bool {
         let r = &self.request;

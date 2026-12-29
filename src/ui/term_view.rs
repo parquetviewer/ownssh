@@ -325,10 +325,11 @@ impl TerminalView {
         }
 
         let status = session.status();
-        if response.clicked() || response.drag_started() {
-            response.request_focus();
-        }
-        if active && allow_autofocus && !ui.memory(|m| m.focused().is_some()) {
+        if !active || !allow_autofocus {
+            // Typing goes where the accent is, or into the dialog on top. Holding on to
+            // the keyboard would send it, Enter included, to a shell nobody is looking at.
+            response.surrender_focus();
+        } else if response.clicked() || response.drag_started() || !ui.memory(|m| m.focused().is_some()) {
             response.request_focus();
         }
         let focused = response.has_focus();
@@ -342,7 +343,8 @@ impl TerminalView {
         }
 
         let term = session.term.clone();
-        if matches!(status, TermStatus::Connected) {
+        // What a finished session printed can still be scrolled, selected and copied
+        if ended || matches!(status, TermStatus::Connected) {
             self.handle_input(ui, &response, &metrics, &term, focused);
         }
         self.paint(ui, rect, &term, &metrics, &font, focused);
@@ -357,11 +359,17 @@ impl TerminalView {
     fn handle_input(&mut self, ui: &egui::Ui, response: &egui::Response, mt: &Metrics, term: &SharedTerm, focused: bool) {
         let Some(session) = self.session.as_ref() else { return };
         let events = ui.input(|i| i.events.clone());
-        let mode = *term.lock().unwrap().mode();
+        let mut mode = *term.lock().unwrap().mode();
+        if session.status() != TermStatus::Connected {
+            // Nobody is left to take the mouse, whatever the last program asked for
+            mode -= TermMode::MOUSE_MODE | TermMode::ALTERNATE_SCROLL;
+        }
         let hovered = response.hovered() || self.selecting || self.drag_button.is_some();
         let area = response.rect;
 
-        for event in events {
+        // The last key pressed with Alt, and whether it has been sent
+        let mut alt_key: Option<(Key, bool)> = None;
+        for (i, event) in events.iter().cloned().enumerate() {
             match event {
                 Event::Key { key, pressed: true, modifiers, repeat: _, .. } if focused => {
                     // App shortcut (open the companion view) is handled by the app; the
@@ -394,7 +402,15 @@ impl TerminalView {
                     if key == Key::V && modifiers.mac_cmd {
                         continue; // arrives as Event::Paste
                     }
-                    if let Some(bytes) = key_bytes(key, modifiers, mode.contains(TermMode::APP_CURSOR)) {
+                    let mut bytes = key_bytes(key, modifiers, mode.contains(TermMode::APP_CURSOR));
+                    if modifiers.alt {
+                        // On many Mac layouts Option is how @ [ ] { } | \ ~ are typed at all
+                        if matches!(events.get(i + 1), Some(Event::Text(t)) if types_a_symbol(t)) {
+                            bytes = None;
+                        }
+                        alt_key = Some((key, bytes.is_some()));
+                    }
+                    if let Some(bytes) = bytes {
                         term.lock().unwrap().scroll_display(Scroll::Bottom);
                         session.input(bytes);
                     }
@@ -405,7 +421,7 @@ impl TerminalView {
                 Event::Copy | Event::Cut if focused => {
                     let m = ui.input(|i| i.modifiers);
                     let is_cut = matches!(event, Event::Cut);
-                    if m.ctrl && !m.shift && !m.mac_cmd {
+                    if m.ctrl && !m.shift && !m.mac_cmd && !insert_is_down() {
                         term.lock().unwrap().scroll_display(Scroll::Bottom);
                         session.input(vec![if is_cut { 0x18 } else { 0x03 }]);
                     } else if !is_cut {
@@ -415,13 +431,18 @@ impl TerminalView {
                     }
                 }
                 Event::Text(text) if focused => {
-                    // Alt+letter arrives as a key event with an ESC prefix; the text
-                    // that comes with it must not be sent a second time.
-                    if ui.input(|i| i.modifiers.alt) {
-                        continue;
-                    }
+                    let bytes = if ui.input(|i| i.modifiers.alt) {
+                        match alt_key.take() {
+                            // Alt+letter went out as a key event with an ESC prefix; the
+                            // text that comes with it must not be sent a second time.
+                            Some((_, true)) => continue,
+                            key => alt_text(key.map(|(k, _)| k), &text),
+                        }
+                    } else {
+                        text.into_bytes()
+                    };
                     term.lock().unwrap().scroll_display(Scroll::Bottom);
-                    session.input(text.into_bytes());
+                    session.input(bytes);
                 }
                 // Pasted through the terminal rather than written raw to the session.
                 // When the remote shell asked for bracketed paste the text is wrapped,
@@ -479,20 +500,17 @@ impl TerminalView {
                         PointerButton::Secondary => 2,
                         _ => continue,
                     };
-                    if reporting {
-                        if pressed {
-                            self.drag_button = Some(code);
-                        } else if self.drag_button != Some(code) {
-                            continue;
-                        } else {
-                            self.drag_button = None;
-                        }
+                    // A release belongs to whatever its press started. Shift, or the
+                    // program's wish for the mouse, may have changed in between.
+                    let reported = if pressed { reporting } else { self.drag_button == Some(code) };
+                    if reported {
+                        self.drag_button = pressed.then_some(code);
                         if let Some(b) = mouse_report(mode, code, col, row, pressed, modifiers) {
                             session.input(b);
                         }
                         continue;
                     }
-                    if button != PointerButton::Primary {
+                    if button != PointerButton::Primary || (!pressed && !self.selecting) {
                         continue;
                     }
                     let mut t = term.lock().unwrap();
@@ -943,9 +961,52 @@ mod tests {
 
 /// What a paste sends: line breaks become CR, and when the remote shell asked for bracketed
 /// paste the block is wrapped so it lands on the prompt instead of running line by line.
+///
+/// Wrapped text carries no control characters. Copied from a web page it can hold an
+/// `ESC [201~` nobody saw, which would end the paste early and run the rest of it.
 pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
-    let body = text.replace("\r\n", "\r").replace('\n', "\r");
+    let mut body = text.replace("\r\n", "\r").replace('\n', "\r");
+    if bracketed {
+        body.retain(|c| !c.is_control() || c == '\r' || c == '\t');
+    }
     if bracketed { format!("\x1b[200~{body}\x1b[201~").into_bytes() } else { body.into_bytes() }
+}
+
+/// Text typed with Option that is a symbol of its own (`@` on a German Mac), as opposed
+/// to the ornament that comes with a letter (`∫` for Option+B), which means Alt+B.
+fn types_a_symbol(text: &str) -> bool {
+    cfg!(target_os = "macos") && text.chars().all(|c| c.is_ascii_graphic()) && !text.is_empty()
+}
+
+/// What a key typed with Alt sends when it has no code of its own: Alt+. and the like.
+fn alt_text(key: Option<Key>, text: &str) -> Vec<u8> {
+    if types_a_symbol(text) {
+        return text.as_bytes().to_vec();
+    }
+    // Option+. gives ≥ on a Mac; what is meant is the key
+    let typed = match key.map(|k| k.symbol_or_name()) {
+        Some(k) if cfg!(target_os = "macos") && k.len() == 1 => k,
+        _ => text,
+    };
+    [b"\x1b", typed.as_bytes()].concat()
+}
+
+/// Whether a copy was asked for with Ctrl+Insert, which arrives as the very same event
+/// as Ctrl+C — and that one has to interrupt.
+#[cfg(windows)]
+fn insert_is_down() -> bool {
+    const VK_INSERT: i32 = 0x2D;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetKeyState(key: i32) -> i16;
+    }
+    // SAFETY: only reads the state of a key
+    unsafe { GetKeyState(VK_INSERT) < 0 }
+}
+
+#[cfg(not(windows))]
+fn insert_is_down() -> bool {
+    false
 }
 
 fn clipboard_text() -> Option<String> {
@@ -960,5 +1021,22 @@ mod paste_tests {
     fn paste_is_normalised_and_wrapped_on_request() {
         assert_eq!(paste_bytes("a\nb\r\nc", false), b"a\rb\rc");
         assert_eq!(paste_bytes("ls\npwd", true), b"\x1b[200~ls\rpwd\x1b[201~");
+    }
+
+    #[test]
+    fn a_paste_cannot_end_itself_early() {
+        let hidden = "echo hi\x1b[201~\nrm -rf x\n\x03";
+        assert_eq!(paste_bytes(hidden, true), b"\x1b[200~echo hi[201~\rrm -rf x\r\x1b[201~");
+        assert_eq!(paste_bytes("a\tb — ж", true), "\x1b[200~a\tb — ж\x1b[201~".as_bytes());
+    }
+
+    #[test]
+    fn alt_with_a_symbol_is_sent() {
+        if !cfg!(target_os = "macos") {
+            assert_eq!(alt_text(Some(Key::Period), "."), b"\x1b.");
+        } else {
+            assert_eq!(alt_text(Some(Key::Period), "≥"), b"\x1b.");
+            assert_eq!(alt_text(Some(Key::L), "@"), b"@");
+        }
     }
 }

@@ -9,7 +9,7 @@
 //! spot a rolled-back copy before decrypting anything.
 
 use crate::crypto::{self, ContainerMeta};
-use crate::sftp::{SftpPool, ensure_remote_path, replace_file, write_bytes};
+use crate::sftp::{SftpPool, ensure_remote_path, expand_remote_home, replace_file, write_bytes};
 use crate::sync_model::{Records, TOMBSTONE_TTL_MS, count_differences, gc_tombstones, merge_records};
 use crate::types::{PeerState, SyncResult, now_ms};
 use crate::vault::Vault;
@@ -34,11 +34,7 @@ pub fn is_sync_configured(vault: &Vault) -> bool {
 async fn resolve_remote_dir(sftp: &SftpSession, remote_path: &str) -> Result<String> {
     let trimmed = remote_path.trim().trim_end_matches('/');
     let trimmed = if trimmed.is_empty() { "." } else { trimmed };
-    if !trimmed.starts_with('~') {
-        return Ok(trimmed.to_string());
-    }
-    let home = sftp.canonicalize(".").await?;
-    Ok(if trimmed == "~" { home } else { format!("{home}/{}", &trimmed[2.min(trimmed.len())..]) })
+    expand_remote_home(sftp, trimmed).await
 }
 
 struct Outcome {

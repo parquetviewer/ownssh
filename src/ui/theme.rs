@@ -147,7 +147,8 @@ pub fn apply(ctx: &egui::Context) {
 
 /// Windows and macOS ship good monospace faces; the bundled Hack stays as the
 /// fallback so a bare system still renders. A CJK face is added as a last
-/// resort so file names in those scripts do not come out as boxes.
+/// resort so file names in those scripts do not come out as boxes, and before it one
+/// with the marks command line tools print: ✓ ✗ ⚠ and the spinners.
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
@@ -168,6 +169,21 @@ fn install_fonts(ctx: &egui::Context) {
     if let Some((name, data)) = first_font(&ui_candidates, "system-ui") {
         fonts.font_data.insert(name.clone(), Arc::new(data));
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0, name);
+    }
+
+    let symbol_fonts = [
+        "C:/Windows/Fonts/seguisym.ttf",
+        "/System/Library/Fonts/ZapfDingbats.ttf",
+        "/System/Library/Fonts/Apple Symbols.ttf",
+        "/System/Library/Fonts/Apple Braille.ttf",
+    ];
+    for path in symbol_fonts {
+        if let Some((name, data)) = first_font(&[path], path) {
+            fonts.font_data.insert(name.clone(), Arc::new(data));
+            for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                fonts.families.entry(family).or_default().push(name.clone());
+            }
+        }
     }
 
     let cjk_candidates = [
@@ -272,6 +288,22 @@ mod tests {
         assert_eq!(parse_hex("zzzzzz"), None);
         assert_eq!(parse_hex("#fff"), None);
         assert_eq!(server_color(None), ACCENT);
+    }
+
+    #[test]
+    fn what_command_line_tools_print_has_glyphs() {
+        if !cfg!(any(windows, target_os = "macos")) {
+            return; // whatever fonts happen to be installed
+        }
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut missing = String::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = egui::FontId::monospace(13.0);
+            missing = ui.fonts_mut(|f| "✓✗✔✘⚠ℹ❯➜●○◆▶★…•→⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏жщ日".chars().filter(|c| !f.has_glyph(&font, *c)).collect());
+        });
+        out.textures_delta.clear();
+        assert_eq!(missing, "");
     }
 
     #[test]

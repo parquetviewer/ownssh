@@ -5,10 +5,10 @@
 //! The walk is the same whether the far side is this machine or another server —
 //! only the shape of the destination path differs, which is what `Side` is for.
 
-use crate::local_fs::{self, ProgressFn};
+use crate::local_fs::{self, Arriving, Claimed, ProgressFn};
 use crate::sftp::{
-    Resume, SftpPool, copy_between, download_file, ensure_remote_dir, join_remote, part_path, remote_base,
-    remote_dirname, upload_file,
+    Resume, SftpPool, copy_between, download_file, ensure_remote_dir, is_dir, is_special, join_remote, part_path,
+    remote_base, remote_dirname, upload_file,
 };
 use crate::types::{ConflictPolicy, Progress, ServerConfig, TransferResult, TransferTarget, is_never_transferred};
 use crate::unique_name::next_free_name;
@@ -46,7 +46,7 @@ pub struct Plan {
     /// Directories to create, parents first — an empty one has no file to make it.
     pub dirs: Vec<String>,
     pub bytes: u64,
-    /// Targets left where they are because they are regenerated build junk.
+    /// Targets left where they are: regenerated build junk, sockets and pipes.
     pub skipped: usize,
 }
 
@@ -57,10 +57,15 @@ async fn walk_into(sftp: &SftpSession, from_dir: &str, to_dir: &str, plan: &mut 
     let mut stack = vec![(from_dir.to_string(), to_dir.to_string())];
     while let Some((from_dir, to_dir)) = stack.pop() {
         plan.dirs.push(to_dir.clone());
+        let mut claimed = Claimed::default();
+        // A server takes the name as it is; this machine may have to be given another
+        let mut place = |name: &str, is_directory: bool| match side {
+            Side::Local => side.join(&to_dir, &claimed.claim(name, is_directory)),
+            Side::Remote => side.join(&to_dir, name),
+        };
         for item in sftp.read_dir(from_dir.clone()).await? {
             let name = item.file_name();
             let from = join_remote(&from_dir, &name);
-            let to = side.join(&to_dir, &name);
             let md = item.metadata();
 
             if md.is_symlink() {
@@ -68,18 +73,23 @@ async fn walk_into(sftp: &SftpSession, from_dir: &str, to_dir: &str, plan: &mut 
                 // that is what keeps a link pointing back up its own tree from
                 // turning the walk into an endless one.
                 match sftp.metadata(from.clone()).await {
-                    Ok(target) if !target.is_dir() => plan.files.push(PlanItem { from, to, size: target.len() }),
+                    Ok(target) if !is_dir(&target) && !is_special(&target) => {
+                        plan.files.push(PlanItem { from, to: place(&name, false), size: target.len() })
+                    }
                     _ => {}
                 }
-            } else if md.is_dir() {
+            } else if is_special(&md) {
+                // A socket or a pipe has no contents to carry, and reading one never ends
+                continue;
+            } else if is_dir(&md) {
                 // Build junk is left where it is for the same reason an upload leaves
                 // it behind: what arrives is bytecode for somebody else's interpreter.
                 if is_never_transferred(&name) {
                     continue;
                 }
-                stack.push((from, to));
+                stack.push((from, place(&name, true)));
             } else {
-                plan.files.push(PlanItem { from, to, size: md.len() });
+                plan.files.push(PlanItem { from, to: place(&name, false), size: md.len() });
             }
         }
     }
@@ -105,7 +115,9 @@ async fn plan_transfer(
                     continue;
                 }
                 let st = sftp.metadata(from.clone()).await?;
-                if st.is_dir() {
+                if is_special(&st) {
+                    plan.skipped += 1;
+                } else if is_dir(&st) {
                     walk_into(&sftp, from, to, &mut plan, side).await?;
                 } else {
                     plan.files.push(PlanItem { from: from.clone(), to: to.clone(), size: st.len() });
@@ -237,6 +249,8 @@ pub async fn run_remote_copy(
     let plan = Arc::new(plan.clone());
     let relative_to = relative_to.trim_end_matches('/').to_string();
     let source = source.clone();
+    // The same machine can be saved twice, under two names
+    let one_server = source.host == target.host && source.port == target.port;
     let progress = on_progress.clone();
     let cursor = Cursor::default();
 
@@ -256,6 +270,11 @@ pub async fn run_remote_copy(
                     async move {
                         while let Some((index, base)) = cursor.next(plan.files.len()) {
                             let file = &plan.files[index];
+                            // Writing a file over itself would empty it first
+                            if one_server && file.from == file.to {
+                                cursor.finished(file.size);
+                                continue;
+                            }
                             ensure_remote_dir(&dst, &remote_dirname(&file.to)).await?;
                             let label = file
                                 .to
@@ -290,25 +309,15 @@ struct UploadJob {
     size: u64,
 }
 
-/// Walks the same way the upload does — including what it leaves out, so the byte
-/// total it feeds the progress bar is one the upload can reach.
+/// What uploading `source` as `dest` would send, and the directories it needs.
 fn plan_upload(source: &Path, dest: &str, files: &mut Vec<UploadJob>, dirs: &mut Vec<String>) -> Result<()> {
-    let md = std::fs::metadata(source)?;
-    if !md.is_dir() {
-        files.push(UploadJob { from: source.to_path_buf(), to: dest.to_string(), size: md.len() });
-        return Ok(());
-    }
-    dirs.push(dest.to_string());
-    for item in std::fs::read_dir(source)? {
-        let item = item?;
-        let name = item.file_name().to_string_lossy().into_owned();
-        let is_dir = std::fs::metadata(item.path()).map(|m| m.is_dir()).unwrap_or(false);
-        // Checked at every level, so a __pycache__ nested deep inside the tree
-        // is left behind exactly like one sitting at the top
-        if is_dir && is_never_transferred(&name) {
-            continue;
+    for item in local_fs::walk(source)? {
+        let to = item.inside.iter().fold(dest.to_string(), |p, part| join_remote(&p, part));
+        if item.is_dir {
+            dirs.push(to);
+        } else {
+            files.push(UploadJob { from: item.path, to, size: item.size });
         }
-        plan_upload(&item.path(), &join_remote(dest, &name), files, dirs)?;
     }
     Ok(())
 }
@@ -368,32 +377,48 @@ pub fn resolve_local_destinations(
     targets: &[TransferTarget],
     policy: ConflictPolicy,
 ) -> (Vec<(String, String)>, usize) {
-    let mut resolved = Vec::new();
-    let mut skipped = 0;
-    for target in targets {
-        let name = remote_base(&target.path);
-        let free = !local_fs::exists(&local_fs::join_local(dir, &name));
-        if free {
-            resolved.push((target.path.clone(), local_fs::join_local(dir, &name)));
-            continue;
-        }
-        if policy == ConflictPolicy::Skip {
-            skipped += 1;
-            continue;
-        }
-        // Resolved one at a time on purpose: two conflicting names both wanting
-        // "(2)" have to see each other's claim, and unique_name reads the disk.
-        let final_name = if policy == ConflictPolicy::KeepBoth {
-            local_fs::unique_name(dir, &name)
-        } else {
-            name
-        };
-        resolved.push((target.path.clone(), local_fs::join_local(dir, &final_name)));
-    }
+    let names = targets.iter().map(|t| (local_fs::safe_name(&remote_base(&t.path)), t.is_directory));
+    let (names, skipped) = local_names(dir, names, policy);
+    let resolved = targets
+        .iter()
+        .zip(names)
+        .filter_map(|(t, name)| Some((t.path.clone(), local_fs::join_local(dir, &name?))))
+        .collect();
     (resolved, skipped)
 }
 
-/// Same, against the names already present in a remote directory.
+/// The name each arrival gets in the local folder `dir`, None for one that is
+/// skipped, and how many were.
+///
+/// The policy is about what was there before. Arrivals never replace each other: they
+/// can come from different folders with one name, and nothing of the kind was asked.
+/// That goes for those of another transfer that is still running, too.
+fn local_names(dir: &str, names: impl Iterator<Item = (String, bool)>, policy: ConflictPolicy) -> (Vec<Option<String>>, usize) {
+    let mut claimed = Claimed::default();
+    let mut skipped = 0;
+    let names = names
+        .map(|(name, is_directory)| {
+            let path = local_fs::join_local(dir, &name);
+            let arriving = local_fs::is_arriving(&path);
+            let there = arriving || local_fs::exists(&path);
+            if there && policy == ConflictPolicy::Skip {
+                skipped += 1;
+                return None;
+            }
+            let name = if arriving || claimed.has(&name) || (there && policy == ConflictPolicy::KeepBoth) {
+                local_fs::unique_name(dir, &name, is_directory, &claimed)
+            } else {
+                name
+            };
+            claimed.add(&name);
+            Some(name)
+        })
+        .collect();
+    (names, skipped)
+}
+
+/// Same, against the names already present in a remote directory. The targets may be
+/// on another server or on this machine.
 pub fn resolve_remote_destinations(
     taken: &mut HashSet<String>,
     dest_dir: &str,
@@ -402,10 +427,14 @@ pub fn resolve_remote_destinations(
 ) -> (Vec<(String, String)>, usize) {
     let mut pairs = Vec::new();
     let mut skipped = 0;
+    let mut claimed: HashSet<String> = HashSet::new();
     for target in targets {
         let name = remote_base(&target.path);
         let mut final_name = name.clone();
-        if taken.contains(&name) {
+        if claimed.contains(&name) {
+            // Two arrivals with one name, from different folders: neither replaces the other
+            final_name = next_free_name(&name, target.is_directory, |c| taken.contains(c));
+        } else if taken.contains(&name) {
             if policy == ConflictPolicy::Skip {
                 skipped += 1;
                 continue;
@@ -416,12 +445,17 @@ pub fn resolve_remote_destinations(
         }
         // Claimed as we go, so two arrivals wanting the same "(2)" cannot collide
         taken.insert(final_name.clone());
+        claimed.insert(final_name.clone());
         pairs.push((target.path.clone(), join_remote(dest_dir, &final_name)));
     }
     (pairs, skipped)
 }
 
 // ---- High level entry points the UI calls ----
+
+/// Held while names are chosen on this machine and until they are marked as taken, so
+/// that two transfers starting together do not settle on the same ones.
+static NAMING: Mutex<()> = Mutex::new(());
 
 pub async fn download_to(
     pool: &SftpPool,
@@ -431,7 +465,12 @@ pub async fn download_to(
     policy: ConflictPolicy,
     on_progress: ProgressFn,
 ) -> Result<TransferResult> {
-    let (resolved, skipped) = resolve_local_destinations(dest_dir, targets, policy);
+    let (resolved, skipped, _arriving) = {
+        let _turn = NAMING.lock().unwrap();
+        let (resolved, skipped) = resolve_local_destinations(dest_dir, targets, policy);
+        let arriving = Arriving::new(resolved.iter().map(|(_, to)| to));
+        (resolved, skipped, arriving)
+    };
     if resolved.is_empty() {
         return Ok(TransferResult { saved: 0, skipped });
     }
@@ -449,8 +488,16 @@ pub async fn download_single(
     local_path: &str,
     on_progress: ProgressFn,
 ) -> Result<TransferResult> {
-    let plan = plan_download(pool, server, &[(remote.to_string(), local_path.to_string())]).await?;
-    let dir = local_fs::to_display_path(Path::new(local_path).parent().unwrap_or(Path::new("")));
+    let local_path = local_path.to_string();
+    let _arriving = {
+        let _turn = NAMING.lock().unwrap();
+        if local_fs::is_arriving(&local_path) {
+            anyhow::bail!("{} is still being downloaded", local_fs::base_local(&local_path));
+        }
+        Arriving::new(std::iter::once(&local_path))
+    };
+    let plan = plan_download(pool, server, &[(remote.to_string(), local_path.clone())]).await?;
+    let dir = local_fs::to_display_path(Path::new(&local_path).parent().unwrap_or(Path::new("")));
     run_download(pool, server, &plan, &dir, on_progress).await?;
     Ok(TransferResult { saved: if plan.skipped > 0 { 0 } else { 1 }, skipped: plan.skipped })
 }
@@ -478,6 +525,28 @@ pub async fn copy_remote(
     Ok(TransferResult { saved: pairs.len() - plan.skipped, skipped: skipped + plan.skipped })
 }
 
+/// Files and folders of this machine into `dest_dir` on a server. One listing decides
+/// every name; without it nothing is sent, as it could land on what is already there.
+pub async fn upload_to(
+    pool: &SftpPool,
+    server: &ServerConfig,
+    sources: &[String],
+    dest_dir: &str,
+    policy: ConflictPolicy,
+    on_progress: ProgressFn,
+) -> Result<TransferResult> {
+    let mut taken: HashSet<String> = pool.list(server, dest_dir).await?.into_iter().map(|e| e.name).collect();
+    let targets: Vec<TransferTarget> =
+        sources.iter().map(|p| TransferTarget { path: p.clone(), is_directory: local_fs::is_directory(p) }).collect();
+    let (pairs, skipped) = resolve_remote_destinations(&mut taken, dest_dir, &targets, policy);
+    if pairs.is_empty() {
+        return Ok(TransferResult { saved: 0, skipped });
+    }
+    let (kept, names): (Vec<String>, Vec<String>) = pairs.into_iter().map(|(from, to)| (from, remote_base(&to))).unzip();
+    upload_paths(pool, server, &kept, &names, dest_dir, on_progress).await?;
+    Ok(TransferResult { saved: kept.len(), skipped })
+}
+
 /// OS files dropped onto a local pane — a plain copy, same conflict rules.
 pub async fn copy_into_local(
     dest_dir: &str,
@@ -485,23 +554,18 @@ pub async fn copy_into_local(
     policy: ConflictPolicy,
     on_progress: ProgressFn,
 ) -> Result<TransferResult> {
-    let mut kept = Vec::new();
-    let mut names = Vec::new();
-    let mut skipped = 0;
-    for source in sources {
-        let name = local_fs::base_local(source);
-        if !local_fs::exists(&local_fs::join_local(dest_dir, &name)) {
-            kept.push(source.clone());
-            names.push(name);
-            continue;
-        }
-        if policy == ConflictPolicy::Skip {
-            skipped += 1;
-            continue;
-        }
-        kept.push(source.clone());
-        names.push(if policy == ConflictPolicy::KeepBoth { local_fs::unique_name(dest_dir, &name) } else { name });
+    if let Some(folder) = sources.iter().find(|s| local_fs::is_directory(s) && local_fs::is_inside(dest_dir, s)) {
+        anyhow::bail!("{} cannot be copied into itself", local_fs::base_local(folder));
     }
+    let arriving = sources.iter().map(|s| (local_fs::base_local(s), local_fs::is_directory(s)));
+    let (kept, names, skipped, _arriving) = {
+        let _turn = NAMING.lock().unwrap();
+        let (resolved, skipped) = local_names(dest_dir, arriving, policy);
+        let (kept, names): (Vec<String>, Vec<String>) =
+            sources.iter().zip(resolved).filter_map(|(source, name)| Some((source.clone(), name?))).unzip();
+        let paths: Vec<String> = names.iter().map(|n| local_fs::join_local(dest_dir, n)).collect();
+        (kept, names, skipped, Arriving::new(paths.iter()))
+    };
     if kept.is_empty() {
         return Ok(TransferResult { saved: 0, skipped });
     }
@@ -549,6 +613,25 @@ mod tests {
         assert!(p[0].1.ends_with("a (2).txt"));
         let (p, _) = resolve_local_destinations(&d, &targets, ConflictPolicy::Replace);
         assert!(p[0].1.ends_with("/a.txt"));
+    }
+
+    /// "Keep both" for `a (2).txt` and `a.txt` where only `a.txt` is there already: the
+    /// first takes its own name, and the second must not settle on the same one.
+    #[test]
+    fn arrivals_never_share_a_local_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = local_fs::to_display_path(dir.path());
+        std::fs::write(dir.path().join("a.txt"), "").unwrap();
+        let targets = [t("/r/a (2).txt", false), t("/r/a.txt", false)];
+        let (p, _) = resolve_local_destinations(&d, &targets, ConflictPolicy::KeepBoth);
+        assert_ne!(p[0].1, p[1].1);
+
+        // From two folders with one name each, where nothing was in the way
+        let targets = [t("/x/new.txt", false), t("/y/new.txt", false)];
+        let (p, _) = resolve_local_destinations(&d, &targets, ConflictPolicy::Replace);
+        assert_ne!(p[0].1, p[1].1);
+        let (p, _) = resolve_remote_destinations(&mut HashSet::new(), "/dst", &targets, ConflictPolicy::Replace);
+        assert_ne!(p[0].1, p[1].1);
     }
 
     #[test]

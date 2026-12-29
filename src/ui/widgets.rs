@@ -38,9 +38,14 @@ impl Dialog {
 
     pub fn show(self, ctx: &egui::Context, add: impl FnOnce(&mut egui::Ui)) {
         let screen = ctx.content_rect();
-        egui::Area::new(self.id.with("scrim")).order(self.order).interactable(false).fixed_pos(screen.min).show(ctx, |ui| {
+        // Takes the clicks that miss the dialog: what is dimmed must not answer them,
+        // least of all change the folder a question about deleting was asked in
+        let scrim = egui::Area::new(self.id.with("scrim")).order(self.order).fixed_pos(screen.min).show(ctx, |ui| {
             ui.painter().rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(120));
+            ui.allocate_rect(screen, egui::Sense::click_and_drag());
         });
+        // A click brings an area to the front; the dialog has to stay in front of its scrim
+        ctx.set_sublayer(scrim.response.layer_id, egui::LayerId::new(self.order, self.id));
         egui::Window::new(&self.title)
             .id(self.id)
             .title_bar(false)

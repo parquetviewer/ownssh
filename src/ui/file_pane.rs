@@ -2,12 +2,13 @@
 //! pixels goes through `Fs`, so the same component drives an SFTP directory on a
 //! server and a folder on this machine.
 
+use super::edits::Edits;
 use super::theme::*;
 use super::widgets::*;
 use super::transfers::{Direction, Hub, Status};
 use crate::core::Core;
-use crate::file_watcher::upload_file_atomic;
 use crate::local_fs::{self, ProgressFn};
+use crate::ssh::SshError;
 use crate::sftp::{join_remote, remote_dirname};
 use crate::transfer;
 use crate::types::{
@@ -19,7 +20,6 @@ use eframe::egui::{
     Sense, Stroke, StrokeKind, Vec2,
 };
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -81,6 +81,28 @@ impl Fs {
         } else {
             Some(remote_dirname(dir.trim_end_matches('/')))
         }
+    }
+
+    /// `path` as typed or saved, in the one shape the rest of the pane relies on: from
+    /// the root, forward slashes, none at the end.
+    async fn normal(&self, path: &str) -> anyhow::Result<String> {
+        let path = match &self.backend {
+            Backend::Remote(s) if !path.starts_with('/') => self.core.pool.expand_home(s, path).await?,
+            Backend::Remote(_) => path.to_string(),
+            Backend::Local { .. } => local_fs::to_display_path(&crate::ssh::expand_home(path)),
+        };
+        Ok(match path.trim_end_matches('/') {
+            "" => "/".into(),
+            drive if drive.len() == 2 && drive.ends_with(':') && self.is_local() => format!("{drive}/"),
+            p => p.to_string(),
+        })
+    }
+
+    /// What is in `path`, under its normal name.
+    async fn open(&self, path: &str) -> anyhow::Result<(String, Vec<FileEntry>)> {
+        let path = self.normal(path).await?;
+        let entries = self.list(&path).await?;
+        Ok((path, entries))
     }
 
     async fn home(&self) -> anyhow::Result<String> {
@@ -177,25 +199,52 @@ struct ConflictPrompt {
     then: Box<dyn FnOnce(&mut FilePane, Choice)>,
 }
 
-struct Notice {
-    local_path: PathBuf,
-    remote_path: String,
-    server: ServerConfig,
-    uploading: bool,
+/// A name being typed in the pane: a new folder's, or a file's new one.
+struct NameField {
+    text: String,
+    /// It asks for the keyboard until it has had it once, and not after that — a field
+    /// that keeps asking takes what is typed into the terminal beside it.
+    focused: bool,
+}
+
+impl NameField {
+    fn new(text: &str) -> NameField {
+        NameField { text: text.to_string(), focused: false }
+    }
+
+    /// Keeps the focus as described; true on the frame the keyboard went elsewhere.
+    fn left(&mut self, edit: &egui::Response) -> bool {
+        if self.focused {
+            return !edit.has_focus();
+        }
+        self.focused = edit.has_focus();
+        if !self.focused {
+            edit.request_focus();
+        }
+        false
+    }
+
+    /// Enter was pressed in the field. Nothing else on this frame gets to see it: the
+    /// file that is selected would open.
+    fn entered(ui: &egui::Ui, edit: &egui::Response) -> bool {
+        edit.lost_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter))
+    }
 }
 
 enum Msg {
-    Listed { epoch: u64, path: String, result: Result<Vec<FileEntry>, String> },
-    Home(String),
+    Listed { epoch: u64, result: Result<(String, Vec<FileEntry>), String> },
+    /// The server could not be reached at all.
+    NoStart { epoch: u64, error: String },
+    /// Where to start, and what was wrong with the folder asked for, if it is not that one.
+    Home { epoch: u64, dir: String, problem: Option<String> },
     OpDone { refresh: Option<String>, error: Option<String> },
     /// The row itself was already settled in the hub; this is for the folder view.
     TransferDone { ok: bool, direction: Direction },
-    Clashes(u64, Vec<String>),
+    Clashes(u64, Result<Vec<String>, String>),
     Roots(Vec<String>),
     PickedSave { remote: String, local: String },
     PickedDir(Vec<TransferTarget>, String),
     PickedUploads(Vec<String>),
-    NoticeUploaded(PathBuf, Result<(), String>),
 }
 
 pub struct FilePane {
@@ -207,7 +256,11 @@ pub struct FilePane {
     rx: Receiver<Msg>,
 
     current: Option<String>,
+    /// The folder asked for last — `current` once it is listed.
+    wanted: Option<String>,
     path_input: String,
+    /// The path field has the keyboard, so what is in it is being typed.
+    typing_path: bool,
     entries: Vec<FileEntry>,
     loading: bool,
     error: String,
@@ -217,16 +270,21 @@ pub struct FilePane {
     anchor: Option<String>,
     sort: (SortCol, bool),
 
-    new_dir: Option<String>,
-    rename: Option<(String, String)>,
-    pending_delete: Option<Vec<String>>,
+    new_dir: Option<NameField>,
+    /// The entry being renamed.
+    rename: Option<(String, NameField)>,
+    /// The entry the open context menu belongs to.
+    menu_for: Option<String>,
+    /// What to delete, with the folder it is in: the pane may show another one by the
+    /// time the question is answered.
+    pending_delete: Option<(String, Vec<String>)>,
     deleting: bool,
 
     /// Transfer rows live in the window-wide hub, so they outlive this pane being hidden or closed.
     hub: Hub,
     conflicts: VecDeque<ConflictPrompt>,
     checks: HashMap<u64, Box<dyn FnOnce(&mut FilePane, Vec<String>)>>,
-    notices: Vec<Notice>,
+    edits: Edits,
     roots: Vec<String>,
     next_token: u64,
     /// A drag from another pane is over one of this pane's folder rows.
@@ -248,7 +306,9 @@ impl FilePane {
             tx,
             rx,
             current: None,
+            wanted: None,
             path_input: String::new(),
+            typing_path: false,
             entries: vec![],
             loading: true,
             error: String::new(),
@@ -258,12 +318,13 @@ impl FilePane {
             sort: (SortCol::Name, true),
             new_dir: None,
             rename: None,
+            menu_for: None,
             pending_delete: None,
             deleting: false,
             hub: Hub::of(ctx),
             conflicts: VecDeque::new(),
             checks: HashMap::new(),
-            notices: vec![],
+            edits: Edits::of(ctx),
             roots: vec![],
             next_token: 1,
             drop_row_hovered: false,
@@ -275,8 +336,12 @@ impl FilePane {
     }
 
     pub fn set_server(&mut self, server: ServerConfig) {
-        if let Backend::Remote(s) = &mut self.fs.backend {
-            *s = server;
+        let Backend::Remote(s) = &mut self.fs.backend else { return };
+        let changed = *s != server;
+        *s = server;
+        // Never got in with the old settings; the new ones may be the fix
+        if changed && self.current.is_none() && !self.loading {
+            self.start();
         }
     }
 
@@ -290,6 +355,16 @@ impl FilePane {
     /// Names of the selected entries, sorted.
     pub fn selected_names(&self) -> Vec<String> {
         self.selected.iter().cloned().collect()
+    }
+
+    /// What the pane is telling the user went wrong; empty when nothing did.
+    pub fn error(&self) -> &str {
+        &self.error
+    }
+
+    /// A question of this pane is on screen.
+    pub fn is_asking(&self) -> bool {
+        self.pending_delete.is_some() || !self.conflicts.is_empty()
     }
 
     /// The folder on screen, once listed.
@@ -322,45 +397,87 @@ impl FilePane {
                 ctx.request_repaint();
             });
         }
-        // A server's start directory applies to the SFTP pane as well as the shell
-        if let Some(dir) = self.server().and_then(|s| s.initial_dir()).map(str::to_string) {
-            self.load_dir(dir);
-            return;
-        }
-        let fs = self.fs.clone();
-        self.spawn(async move { Msg::Home(fs.home().await.unwrap_or_else(|_| "/".into())) });
-    }
-
-    pub fn load_dir(&mut self, path: String) {
         self.loading = true;
         self.error.clear();
+        // A server's start directory applies to the SFTP pane as well as the shell
+        let start = self.server().and_then(|s| s.initial_dir()).map(str::to_string);
         self.generation += 1;
         let epoch = self.generation;
         let fs = self.fs.clone();
         self.spawn(async move {
-            let result = fs.list(&path).await.map_err(|e| error_text(&e));
-            Msg::Listed { epoch, path, result }
+            let mut problem = None;
+            if let Some(dir) = start {
+                match fs.open(&dir).await {
+                    Ok(listed) => return Msg::Listed { epoch, result: Ok(listed) },
+                    // One that is gone is no reason to show nothing at all
+                    Err(e) => problem = Some(e),
+                }
+            }
+            // Not let in, or not even there: asking again would only be another failed login
+            if let Some(e) = problem.as_ref().filter(|e| e.is::<SshError>()) {
+                return Msg::NoStart { epoch, error: error_text(e) };
+            }
+            match fs.home().await {
+                Ok(dir) => Msg::Home { epoch, dir, problem: problem.map(|e| error_text(&e)) },
+                Err(e) if e.is::<SshError>() => Msg::NoStart { epoch, error: error_text(&e) },
+                Err(_) => Msg::Home { epoch, dir: "/".into(), problem: problem.map(|e| error_text(&e)) },
+            }
+        });
+    }
+
+    /// Goes to `path`.
+    pub fn load_dir(&mut self, path: String) {
+        self.error.clear();
+        self.wanted = Some(path.clone());
+        self.list(path);
+    }
+
+    /// The same folder again, because the user asked. One that never opened is tried again.
+    fn refresh(&mut self) {
+        match self.wanted.clone().or_else(|| self.current.clone()) {
+            Some(dir) => self.load_dir(dir),
+            None => self.start(),
+        }
+    }
+
+    /// The same folder again, because something in it changed. What the user is told
+    /// stays on screen, and a folder they are on their way to is not called off.
+    fn reload(&mut self) {
+        if let Some(dir) = self.current.clone().filter(|_| self.wanted == self.current) {
+            self.list(dir);
+        }
+    }
+
+    fn list(&mut self, path: String) {
+        self.loading = true;
+        self.generation += 1;
+        let epoch = self.generation;
+        let fs = self.fs.clone();
+        self.spawn(async move {
+            Msg::Listed { epoch, result: fs.open(&path).await.map_err(|e| error_text(&e)) }
         });
     }
 
     fn refresh_if_still_here(&mut self, path: &str) {
         if self.current.as_deref() == Some(path) {
-            self.load_dir(path.to_string());
+            self.reload();
         }
     }
 
     // ---- Messages from background work ----
 
-    fn drain(&mut self) {
+    /// Takes in what came back from the background. For panes that are not on screen as
+    /// well: an upload whose names have been checked starts from here.
+    pub fn tick(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Listed { epoch, path, result } => {
+                Msg::Listed { epoch, result } => {
                     if epoch != self.generation {
                         continue; // a newer listing was asked for
                     }
                     self.loading = false;
                     match result {
-                        Ok(entries) => {
+                        Ok((path, entries)) => {
                             // A refresh of the same folder (after a transfer, a delete) keeps
                             // what is still there selected; another folder starts afresh
                             if self.current.as_deref() == Some(path.as_str()) {
@@ -371,50 +488,71 @@ impl FilePane {
                             } else {
                                 self.selected.clear();
                                 self.anchor = None;
+                                // Meant for the folder that was here
+                                self.rename = None;
+                                self.new_dir = None;
                             }
                             self.entries = entries;
-                            self.path_input = path.clone();
+                            if !self.typing_path {
+                                self.path_input = path.clone();
+                            }
+                            self.wanted = Some(path.clone());
                             self.current = Some(path);
                         }
-                        Err(e) => self.error = e,
+                        Err(e) => {
+                            self.error = e;
+                            // Still in the folder that is on screen
+                            if self.current.is_some() {
+                                self.wanted = self.current.clone();
+                            }
+                        }
                     }
                 }
-                Msg::Home(home) => self.load_dir(home),
+                Msg::Home { epoch, dir, problem } => {
+                    // Unless the user has gone somewhere else by now
+                    if epoch == self.generation {
+                        self.load_dir(dir);
+                        self.error = problem.unwrap_or_default();
+                    }
+                }
+                Msg::NoStart { epoch, error } => {
+                    if epoch == self.generation {
+                        self.loading = false;
+                        self.error = error;
+                    }
+                }
                 Msg::OpDone { refresh, error } => {
-                    self.deleting = false;
-                    if let Some(e) = error {
-                        self.error = e;
+                    // Opening a file changes no folder, and may finish while a delete runs
+                    if refresh.is_some() {
+                        self.deleting = false;
                     }
                     if let Some(dir) = refresh {
                         self.refresh_if_still_here(&dir);
                     }
+                    if let Some(e) = error {
+                        self.error = e;
+                    }
                 }
                 Msg::TransferDone { ok, direction } => {
-                    // Whatever arrived or left may have changed what this folder holds
-                    if ok && direction != Direction::Down {
-                        if let Some(c) = self.current.clone() {
-                            self.load_dir(c);
-                        }
+                    // Whatever arrived may have changed what this folder holds. What a
+                    // server pane sent down went elsewhere.
+                    if ok && (self.is_local() || direction != Direction::Down) {
+                        self.reload();
                     }
                 }
                 Msg::Clashes(token, names) => {
-                    if let Some(then) = self.checks.remove(&token) {
-                        then(self, names);
+                    let then = self.checks.remove(&token);
+                    match (then, names) {
+                        (Some(then), Ok(names)) => then(self, names),
+                        // Without knowing what is there, going ahead could overwrite it
+                        (Some(_), Err(e)) => self.error = format!("Nothing was transferred — could not check what is already there: {e}"),
+                        (None, _) => {}
                     }
                 }
                 Msg::Roots(roots) => self.roots = roots,
                 Msg::PickedSave { remote, local } => self.download_single(remote, local),
                 Msg::PickedDir(targets, dir) => self.download_into(targets, dir),
                 Msg::PickedUploads(paths) => self.upload_local_paths(paths),
-                Msg::NoticeUploaded(local, result) => {
-                    if let Some(n) = self.notices.iter_mut().find(|n| n.local_path == local) {
-                        n.uploading = false;
-                    }
-                    match result {
-                        Ok(()) => self.notices.retain(|n| n.local_path != local),
-                        Err(e) => self.error = format!("Could not upload the changes — {e}"),
-                    }
-                }
             }
         }
         // Finished rows leave a few seconds after they stop moving
@@ -474,22 +612,25 @@ impl FilePane {
         self.checks.insert(token, Box::new(then));
         match dest {
             Backend::Local { .. } => {
-                let clashes = local_fs::conflicts(&dir, &names);
-                let _ = self.tx.send(Msg::Clashes(token, clashes));
-                self.ctx.request_repaint();
+                // Not here and now: the folder may be on a network drive that is asleep
+                self.spawn(async move {
+                    let found = tokio::task::spawn_blocking(move || local_fs::conflicts(&dir, &names)).await;
+                    Msg::Clashes(token, found.map_err(|e| e.to_string()))
+                });
             }
             Backend::Remote(server) => {
                 // One listing rather than a stat per name — a selection of thirty would
                 // otherwise be thirty round trips before anything starts moving.
                 let (core, server) = (self.core.clone(), server.clone());
                 self.spawn(async move {
-                    let present: std::collections::HashSet<String> = core
-                        .pool
-                        .list(&server, &dir)
-                        .await
-                        .map(|l| l.into_iter().map(|e| e.name).collect())
-                        .unwrap_or_default();
-                    Msg::Clashes(token, names.into_iter().filter(|n| present.contains(n)).collect())
+                    let present = core.pool.list(&server, &dir).await;
+                    Msg::Clashes(
+                        token,
+                        present.map_err(|e| error_text(&e)).map(|there| {
+                            let there: std::collections::HashSet<String> = there.into_iter().map(|e| e.name).collect();
+                            names.into_iter().filter(|n| there.contains(n)).collect()
+                        }),
+                    )
                 });
             }
         }
@@ -632,34 +773,7 @@ impl FilePane {
         let label = if paths.len() == 1 { names[0].clone() } else { format!("{} items", paths.len()) };
         let detail = Some("Uploading…".to_string());
         self.run_transfer(Some(server.clone()), Direction::Up, label, detail, move |progress| async move {
-            let (mut kept, mut kept_names, mut skipped) = (vec![], vec![], 0);
-            // One listing decides every name, so two arrivals wanting "(2)" see each other
-            let mut taken: std::collections::HashSet<String> =
-                core.pool.list(&server, &dir).await.map(|l| l.into_iter().map(|e| e.name).collect()).unwrap_or_default();
-            for (path, name) in paths.iter().zip(&names) {
-                let is_dir = local_fs::is_directory(path);
-                let mut final_name = name.clone();
-                if taken.contains(name) {
-                    match policy {
-                        ConflictPolicy::Skip => {
-                            skipped += 1;
-                            continue;
-                        }
-                        ConflictPolicy::KeepBoth => {
-                            final_name = crate::unique_name::next_free_name(name, is_dir, |c| taken.contains(c));
-                        }
-                        ConflictPolicy::Replace => {}
-                    }
-                }
-                taken.insert(final_name.clone());
-                kept.push(path.clone());
-                kept_names.push(final_name);
-            }
-            if kept.is_empty() {
-                return Ok(TransferResult { saved: 0, skipped });
-            }
-            transfer::upload_paths(&core.pool, &server, &kept, &kept_names, &dir, progress).await?;
-            Ok(TransferResult { saved: kept.len(), skipped })
+            transfer::upload_to(&core.pool, &server, &paths, &dir, policy, progress).await
         });
     }
 
@@ -766,16 +880,12 @@ impl FilePane {
             return;
         }
         match self.fs.backend.clone() {
-            Backend::Local { .. } if choose => {
+            Backend::Local { .. } => {
                 self.spawn(async move {
-                    let r = local_fs::open_with_chooser(&local_fs::native(&full)).await;
+                    let local = local_fs::native(&full);
+                    let r = if choose { local_fs::open_with_chooser(&local).await } else { local_fs::open_with_default(&local).await };
                     Msg::OpDone { refresh: None, error: r.err().map(|e| error_text(&e)) }
                 });
-            }
-            Backend::Local { .. } => {
-                if let Err(e) = local_fs::open_with_os(&full) {
-                    self.error = error_text(&e);
-                }
             }
             Backend::Remote(server) => {
                 // Opening a remote file is a download first, so it gets a row like one
@@ -789,7 +899,7 @@ impl FilePane {
                         if choose {
                             local_fs::open_with_chooser(&local).await?;
                         } else {
-                            open::that(&local)?;
+                            local_fs::open_with_default(&local).await?;
                         }
                         Ok(())
                     }
@@ -802,8 +912,7 @@ impl FilePane {
         }
     }
 
-    fn do_delete(&mut self, names: Vec<String>) {
-        let Some(dir) = self.current.clone() else { return };
+    fn do_delete(&mut self, dir: String, names: Vec<String>) {
         self.deleting = true;
         let fs = self.fs.clone();
         self.spawn(async move {
@@ -836,27 +945,6 @@ impl FilePane {
         self.spawn(async move {
             let r = fs.rename(&fs.join(&dir, &from), &fs.join(&dir, &to)).await;
             Msg::OpDone { refresh: Some(dir), error: r.err().map(|e| error_text(&e)) }
-        });
-    }
-
-    /// A file opened from this server was saved locally.
-    pub fn push_notice(&mut self, local_path: PathBuf, remote_path: String, server: ServerConfig) {
-        if self.server().map(|s| s.id.as_str()) != Some(server.id.as_str()) {
-            return;
-        }
-        if self.notices.iter().any(|n| n.local_path == local_path) {
-            return;
-        }
-        self.notices.push(Notice { local_path, remote_path, server, uploading: false });
-    }
-
-    fn upload_notice(&mut self, index: usize) {
-        let Some(n) = self.notices.get_mut(index) else { return };
-        n.uploading = true;
-        let (core, server, local, remote) = (self.core.clone(), n.server.clone(), n.local_path.clone(), n.remote_path.clone());
-        self.spawn(async move {
-            let r = upload_file_atomic(&core.pool, &server, &local, &remote).await;
-            Msg::NoticeUploaded(local, r.map_err(|e| error_text(&e)))
         });
     }
 
@@ -919,18 +1007,25 @@ impl FilePane {
     // ---- Drawing ----
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
-        self.drain();
         let rect = ui.available_rect_before_wrap();
         self.last_rect = rect;
         ui.painter().rect_filled(rect, CornerRadius::ZERO, BG);
 
-        self.notice_bar(ui);
+        if let Some(id) = self.server().map(|s| s.id.clone()) {
+            self.edits.show(ui, &self.core, |e| e.server.id == id);
+        }
         self.toolbar(ui);
         if !self.error.is_empty() {
-            ui.horizontal(|ui| {
-                ui.add_space(12.0);
-                ui.label(RichText::new(&self.error).color(RED).size(FONT_META));
-                if icon_button(ui, Icon::Close, "Hide").clicked() {
+            // The button first, so a long message wraps beside it rather than push it out
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                let hide = icon_button(ui, Icon::Close, "Hide").clicked();
+                // From the top: centred, it would take all the height there is, and the list with it
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 0, top: 4, bottom: 4 }).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(&self.error).color(RED).size(FONT_META)).wrap());
+                    });
+                });
+                if hide {
                     self.error.clear();
                 }
             });
@@ -957,6 +1052,11 @@ impl FilePane {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(Layout::top_down(Align::Min)));
             child.set_clip_rect(area.intersect(ui.clip_rect()));
             self.transfers_view(&mut child, area, &rows);
+        }
+        // Let go over the toolbar or the transfers: the "drop here" frame covers them too
+        let whole = ui.interact(rect, ui.scope_id().with(("whole", self.uid)), Sense::hover());
+        if let Some(drag) = super::take_drop::<PaneDrag>(&whole) {
+            self.accept_drag(&drag, None);
         }
         self.drop_overlay(ui, rect);
         self.dialogs(ui.ctx());
@@ -1021,34 +1121,6 @@ impl FilePane {
         self.accept_drag(drag, None);
     }
 
-    fn notice_bar(&mut self, ui: &mut egui::Ui) {
-        let mut upload = None;
-        let mut dismiss = None;
-        for (i, n) in self.notices.iter().enumerate() {
-            egui::Frame::new().fill(BG3).inner_margin(egui::Margin::symmetric(12, 4)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{} was changed locally", base_name(&n.remote_path))).color(TEXT));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Dismiss").clicked() {
-                            dismiss = Some(i);
-                        }
-                        let label = if n.uploading { "Uploading…" } else { "Upload changes" };
-                        if ui.add_enabled(!n.uploading, egui::Button::new(label)).clicked() {
-                            upload = Some(i);
-                        }
-                    });
-                });
-            });
-        }
-        if let Some(i) = upload {
-            self.upload_notice(i);
-        }
-        if let Some(i) = dismiss {
-            let n = self.notices.remove(i);
-            self.core.watcher.stop_watching(&n.local_path);
-        }
-    }
-
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         let remote = !self.is_local();
         egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
@@ -1061,9 +1133,7 @@ impl FilePane {
                     }
                 }
                 if icon_button(ui, Icon::Refresh, "Refresh").clicked() {
-                    if let Some(c) = self.current.clone() {
-                        self.load_dir(c);
-                    }
+                    self.refresh();
                 }
 
                 if !self.roots.is_empty() && self.roots.len() > 1 {
@@ -1082,7 +1152,8 @@ impl FilePane {
                     [(ui.available_width() - buttons_w).max(80.0), 28.0],
                     egui::TextEdit::singleline(&mut self.path_input).font(FontId::monospace(FONT_META)).vertical_align(Align::Center),
                 );
-                if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                self.typing_path = edit.has_focus();
+                if NameField::entered(ui, &edit) {
                     let p = self.path_input.trim().to_string();
                     if !p.is_empty() {
                         self.load_dir(p);
@@ -1090,7 +1161,7 @@ impl FilePane {
                 }
 
                 if icon_button(ui, Icon::Plus, "New folder").clicked() {
-                    self.new_dir = Some(String::new());
+                    self.new_dir = Some(NameField::new(""));
                 }
                 if remote {
                     let any = !self.selected.is_empty();
@@ -1102,7 +1173,7 @@ impl FilePane {
                     }
                 }
                 if icon_button_ex(ui, Icon::Trash, "Delete selection", !self.selected.is_empty(), TEXT_MID).clicked() {
-                    self.pending_delete = Some(self.selected.iter().cloned().collect());
+                    self.ask_delete();
                 }
             });
 
@@ -1110,16 +1181,17 @@ impl FilePane {
                 let mut commit = None;
                 let mut cancel = false;
                 ui.horizontal(|ui| {
-                    let name = self.new_dir.as_mut().unwrap();
-                    let edit = ui.add(egui::TextEdit::singleline(name).hint_text("New folder name").desired_width(220.0));
-                    edit.request_focus();
-                    if ui.input(|i| i.key_pressed(Key::Enter)) && !name.trim().is_empty() {
-                        commit = Some(name.trim().to_string());
+                    let field = self.new_dir.as_mut().unwrap();
+                    let edit = ui.add(egui::TextEdit::singleline(&mut field.text).hint_text("New folder name").desired_width(220.0));
+                    // It stays open without the keyboard: there are buttons beside it
+                    field.left(&edit);
+                    let name = field.text.trim();
+                    let entered = NameField::entered(ui, &edit);
+                    if (ui.button("Create").clicked() || entered) && !name.is_empty() {
+                        commit = Some(name.to_string());
                     }
-                    if ui.button("Create").clicked() && !name.trim().is_empty() {
-                        commit = Some(name.trim().to_string());
-                    }
-                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    let escaped = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape));
+                    if ui.button("Cancel").clicked() || escaped {
                         cancel = true;
                     }
                 });
@@ -1187,7 +1259,10 @@ impl FilePane {
         // Rows touch: a run of selected files is one band, not stripes with gaps
         ui.spacing_mut().item_spacing.y = 0.0;
         let pitch = row_h + 4.0;
-        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, pitch, sorted.len(), |ui, range| {
+        // Each folder keeps its own place: a new one starts at the top, and on the way
+        // back the list is where it was left
+        let scroll = egui::ScrollArea::vertical().id_salt(("files", self.uid, &self.current)).auto_shrink(false);
+        scroll.show_rows(ui, pitch, sorted.len(), |ui, range| {
             for idx in range {
                 let entry = &sorted[idx];
                 let (band, resp) = ui.allocate_exact_size(Vec2::new(rect.width(), pitch), Sense::click_and_drag());
@@ -1210,12 +1285,11 @@ impl FilePane {
                 let renaming = self.rename.as_ref().is_some_and(|(n, _)| n == &entry.name);
                 let name_rect = Rect::from_min_size(r.min + Vec2::new(36.0, 0.0), Vec2::new(name_w - 40.0, row_h));
                 if renaming {
-                    let (_, text) = self.rename.as_mut().unwrap();
-                    let edit = ui.put(name_rect.shrink2(Vec2::new(0.0, 2.0)), egui::TextEdit::singleline(text));
-                    edit.request_focus();
-                    if ui.input(|i| i.key_pressed(Key::Enter)) {
-                        commit_rename = Some((entry.name.clone(), text.trim().to_string()));
-                    } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+                    let (_, field) = self.rename.as_mut().unwrap();
+                    let edit = ui.put(name_rect.shrink2(Vec2::new(0.0, 2.0)), egui::TextEdit::singleline(&mut field.text));
+                    if NameField::entered(ui, &edit) {
+                        commit_rename = Some((entry.name.clone(), field.text.trim().to_string()));
+                    } else if field.left(&edit) {
                         cancel_rename = true;
                     }
                 } else {
@@ -1252,10 +1326,13 @@ impl FilePane {
                 if resp.double_clicked() && !renaming && !picking {
                     open_entry = Some(entry.clone());
                 }
-                if resp.secondary_clicked() && !self.selected.contains(&entry.name) {
-                    self.selected.clear();
-                    self.selected.insert(entry.name.clone());
-                    self.anchor = Some(entry.name.clone());
+                if resp.secondary_clicked() {
+                    self.menu_for = Some(entry.name.clone());
+                    if !self.selected.contains(&entry.name) {
+                        self.selected.clear();
+                        self.selected.insert(entry.name.clone());
+                        self.anchor = Some(entry.name.clone());
+                    }
                 }
 
                 // Starts a drag carrying what is selected
@@ -1277,6 +1354,11 @@ impl FilePane {
                 }
 
                 resp.context_menu(|ui| {
+                    // The menu hangs on the row, and a refresh can put another entry there
+                    let Some(entry) = sorted.iter().find(|e| Some(&e.name) == self.menu_for.as_ref()) else {
+                        ui.close();
+                        return;
+                    };
                     if ui.button("Open").clicked() {
                         open_entry = Some(entry.clone());
                         ui.close();
@@ -1313,7 +1395,7 @@ impl FilePane {
 
         body_resp.context_menu(|ui| {
             if ui.button("New folder").clicked() {
-                self.new_dir = Some(String::new());
+                self.new_dir = Some(NameField::new(""));
                 ui.close();
             }
             if !self.is_local() && ui.button("Upload files…").clicked() {
@@ -1321,15 +1403,13 @@ impl FilePane {
                 ui.close();
             }
             if ui.button("Refresh").clicked() {
-                if let Some(c) = self.current.clone() {
-                    self.load_dir(c);
-                }
+                self.refresh();
                 ui.close();
             }
         });
 
         // Keyboard, while the pointer is over this pane and no text field has focus
-        if ui.rect_contains_pointer(rect) && !ui.ctx().egui_wants_keyboard_input() {
+        if ui.rect_contains_pointer(rect) && !self.is_asking() && !ui.ctx().egui_wants_keyboard_input() {
             let (del, f2, all, back, enter) = ui.input(|i| {
                 (
                     i.key_pressed(Key::Delete),
@@ -1359,7 +1439,8 @@ impl FilePane {
         }
 
         if let Some(name) = start_rename {
-            self.rename = Some((name.clone(), name));
+            let field = NameField::new(&name);
+            self.rename = Some((name, field));
         }
         if let Some((from, to)) = commit_rename {
             self.rename = None;
@@ -1369,8 +1450,8 @@ impl FilePane {
         } else if cancel_rename {
             self.rename = None;
         }
-        if want_delete && !self.selected.is_empty() {
-            self.pending_delete = Some(self.selected.iter().cloned().collect());
+        if want_delete {
+            self.ask_delete();
         }
         if let Some(entry) = open_entry {
             self.open_entry(&entry, false);
@@ -1380,6 +1461,12 @@ impl FilePane {
         }
         if let Some((into, drag)) = drop_target {
             self.accept_drag(&drag, into);
+        }
+    }
+
+    fn ask_delete(&mut self) {
+        if let Some(dir) = self.current.clone().filter(|_| !self.selected.is_empty()) {
+            self.pending_delete = Some((dir, self.selected_names()));
         }
     }
 
@@ -1443,7 +1530,11 @@ impl FilePane {
                 .max_height(list.height())
                 .show_rows(&mut child, TRANSFER_ROW_H, rows.len(), |ui, range| {
                     for t in &rows[range] {
-                        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TRANSFER_ROW_H), Sense::hover());
+                        let (r, row) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TRANSFER_ROW_H), Sense::hover());
+                        if let Some(why) = &t.error {
+                            // The row has room for the beginning of it only
+                            row.on_hover_text(why);
+                        }
                         if self.transfer_row(ui, r, t) {
                             hide.push(t.id);
                         }
@@ -1530,7 +1621,7 @@ impl FilePane {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         // Delete confirmation
-        if let Some(names) = self.pending_delete.clone() {
+        if let Some((dir, names)) = self.pending_delete.clone() {
             let mut answer = None;
             Dialog::new("Delete", 340.0).id(egui::Id::new(("delete", self.uid))).show(ctx, |ui| {
                     ui.label(format!("Delete {} item{}?", names.len(), if names.len() == 1 { "" } else { "s" }));
@@ -1554,7 +1645,7 @@ impl FilePane {
             match answer {
                 Some(true) => {
                     self.pending_delete = None;
-                    self.do_delete(names);
+                    self.do_delete(dir, names);
                 }
                 Some(false) => self.pending_delete = None,
                 None => {}
