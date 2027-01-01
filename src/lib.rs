@@ -10,6 +10,7 @@
 //! - `ui` — the window
 
 pub mod applog;
+pub mod cancel;
 pub mod core;
 pub mod devices;
 pub mod events;

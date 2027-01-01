@@ -7,6 +7,7 @@ use super::theme::*;
 use super::widgets::*;
 use super::transfers::{Direction, Hub, Status};
 use crate::core::Core;
+use crate::cancel::{Cancel, Cancelled};
 use crate::local_fs::{self, ProgressFn};
 use crate::ssh::SshError;
 use crate::sftp::{join_remote, remote_dirname};
@@ -239,7 +240,7 @@ enum Msg {
     Home { epoch: u64, dir: String, problem: Option<String> },
     OpDone { refresh: Option<String>, error: Option<String> },
     /// The row itself was already settled in the hub; this is for the folder view.
-    TransferDone { ok: bool, direction: Direction },
+    TransferDone { moved: bool, direction: Direction },
     Clashes(u64, Result<Vec<String>, String>),
     Roots(Vec<String>),
     PickedSave { remote: String, local: String },
@@ -533,10 +534,10 @@ impl FilePane {
                         self.error = e;
                     }
                 }
-                Msg::TransferDone { ok, direction } => {
+                Msg::TransferDone { moved, direction } => {
                     // Whatever arrived may have changed what this folder holds. What a
                     // server pane sent down went elsewhere.
-                    if ok && (self.is_local() || direction != Direction::Down) {
+                    if moved && (self.is_local() || direction != Direction::Down) {
                         self.reload();
                     }
                 }
@@ -590,17 +591,19 @@ impl FilePane {
     /// hidden or closed by then.
     fn run_transfer<F, Fut>(&mut self, server: Option<ServerConfig>, direction: Direction, label: String, detail: Option<String>, make: F) -> u64
     where
-        F: FnOnce(ProgressFn) -> Fut,
+        F: FnOnce(ProgressFn, Cancel) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<TransferResult>> + Send + 'static,
     {
         let id = self.begin_transfer(server, direction, label, detail);
-        let fut = make(self.progress_fn(id));
+        let cancel = self.hub.cancel_of(id);
+        let fut = make(self.progress_fn(id), cancel.clone());
         let hub = self.hub.clone();
         self.spawn(async move {
             let result = fut.await.map_err(|e| error_text(&e));
-            let ok = result.is_ok();
+            // One that was stopped may have brought some of its files
+            let moved = result.is_ok() || cancel.is_cancelled();
             hub.finish(id, result);
-            Msg::TransferDone { ok, direction }
+            Msg::TransferDone { moved, direction }
         });
         id
     }
@@ -723,8 +726,8 @@ impl FilePane {
     fn download_single(&mut self, remote: String, local: String) {
         let Some(server) = self.server().cloned() else { return };
         let (core, label) = (self.core.clone(), base_name(&remote));
-        self.run_transfer(Some(server.clone()), Direction::Down, label, None, move |progress| async move {
-            transfer::download_single(&core.pool, &server, &remote, &local, progress).await
+        self.run_transfer(Some(server.clone()), Direction::Down, label, None, move |progress, cancel| async move {
+            transfer::download_single(&core.pool, &server, &remote, &local, progress, &cancel).await
         });
     }
 
@@ -742,8 +745,8 @@ impl FilePane {
         let label = if targets.len() == 1 { base_name(&targets[0].path) } else { format!("{} items", targets.len()) };
         let detail = Some(format!("→ {}", base_name(&dir)));
         let core = self.core.clone();
-        self.run_transfer(Some(server.clone()), Direction::Down, label, detail, move |progress| async move {
-            transfer::download_to(&core.pool, &server, &targets, &dir, policy, progress).await
+        self.run_transfer(Some(server.clone()), Direction::Down, label, detail, move |progress, cancel| async move {
+            transfer::download_to(&core.pool, &server, &targets, &dir, policy, progress, &cancel).await
         });
     }
 
@@ -772,8 +775,8 @@ impl FilePane {
         let core = self.core.clone();
         let label = if paths.len() == 1 { names[0].clone() } else { format!("{} items", paths.len()) };
         let detail = Some("Uploading…".to_string());
-        self.run_transfer(Some(server.clone()), Direction::Up, label, detail, move |progress| async move {
-            transfer::upload_to(&core.pool, &server, &paths, &dir, policy, progress).await
+        self.run_transfer(Some(server.clone()), Direction::Up, label, detail, move |progress, cancel| async move {
+            transfer::upload_to(&core.pool, &server, &paths, &dir, policy, progress, &cancel).await
         });
     }
 
@@ -790,8 +793,8 @@ impl FilePane {
                 let dest = self.fs.backend.clone();
                 self.resolve_conflicts(&dest, dir.clone(), names, true, move |pane, policy| {
                     let label = if paths.len() == 1 { base_name(&paths[0]) } else { format!("{} items", paths.len()) };
-                    pane.run_transfer(None, Direction::Across, label, Some("Copying…".into()), move |progress| async move {
-                        transfer::copy_into_local(&dir, &paths, policy, progress).await
+                    pane.run_transfer(None, Direction::Across, label, Some("Copying…".into()), move |progress, cancel| async move {
+                        transfer::copy_into_local(&dir, &paths, policy, progress, &cancel).await
                     });
                 });
             }
@@ -844,8 +847,8 @@ impl FilePane {
                     let core = pane.core.clone();
                     let label = if targets.len() == 1 { base_name(&targets[0].path) } else { format!("{} items", targets.len()) };
                     let detail = Some(format!("→ {}", target_server.name));
-                    pane.run_transfer(Some(target_server.clone()), Direction::Across, label, detail, move |progress| async move {
-                        transfer::copy_remote(&core.pool, &source, &targets, &target_server, &dest_dir, policy, progress).await
+                    pane.run_transfer(Some(target_server.clone()), Direction::Across, label, detail, move |progress, cancel| async move {
+                        transfer::copy_remote(&core.pool, &source, &targets, &target_server, &dest_dir, policy, progress, &cancel).await
                     });
                 });
             }
@@ -861,8 +864,8 @@ impl FilePane {
                 let paths: Vec<String> = targets.iter().map(|t| t.path.clone()).collect();
                 self.resolve_conflicts(&dest, dest_dir.clone(), names, true, move |pane, policy| {
                     let label = if paths.len() == 1 { base_name(&paths[0]) } else { format!("{} items", paths.len()) };
-                    pane.run_transfer(None, Direction::Across, label, Some("Copying…".into()), move |progress| async move {
-                        transfer::copy_into_local(&dest_dir, &paths, policy, progress).await
+                    pane.run_transfer(None, Direction::Across, label, Some("Copying…".into()), move |progress, cancel| async move {
+                        transfer::copy_into_local(&dest_dir, &paths, policy, progress, &cancel).await
                     });
                 });
             }
@@ -891,11 +894,15 @@ impl FilePane {
                 // Opening a remote file is a download first, so it gets a row like one
                 let id = self.begin_transfer(Some(server.clone()), Direction::Down, entry.name.clone(), Some("Opening…".into()));
                 let progress = self.progress_fn(id);
+                let cancel = self.hub.cancel_of(id);
                 let (core, hub) = (self.core.clone(), self.hub.clone());
                 self.spawn(async move {
                     let result: anyhow::Result<()> = async {
                         // Still watched for saves either way, whichever program edits it
-                        let local = core.watcher.open_remote_file(&core.pool, &server, &full, Some(progress)).await?;
+                        let local = core.watcher.open_remote_file(&core.pool, &server, &full, Some(progress), &cancel).await?;
+                        if cancel.is_cancelled() {
+                            return Err(Cancelled.into());
+                        }
                         if choose {
                             local_fs::open_with_chooser(&local).await?;
                         } else {
@@ -904,9 +911,9 @@ impl FilePane {
                         Ok(())
                     }
                     .await;
-                    let ok = result.is_ok();
+                    let moved = result.is_ok();
                     hub.finish(id, result.map(|()| TransferResult { saved: 1, skipped: 0 }).map_err(|e| error_text(&e)));
-                    Msg::TransferDone { ok, direction: Direction::Down }
+                    Msg::TransferDone { moved, direction: Direction::Down }
                 });
             }
         }
@@ -1474,6 +1481,7 @@ impl FilePane {
     /// fixed-height row per transfer, scrolling past `TRANSFER_ROWS_SHOWN`.
     fn transfers_view(&mut self, ui: &mut egui::Ui, area: Rect, rows: &[super::transfers::Transfer]) {
         let mut hide = vec![];
+        let mut stop = vec![];
 
         // Header: what is going on overall; a click folds or unfolds the rows
         let head = Rect::from_min_size(area.min, Vec2::new(area.width(), TRANSFER_HEAD_H));
@@ -1536,7 +1544,7 @@ impl FilePane {
                             row.on_hover_text(why);
                         }
                         if self.transfer_row(ui, r, t) {
-                            hide.push(t.id);
+                            if t.status == Status::Running { stop.push(t.id) } else { hide.push(t.id) }
                         }
                     }
                 });
@@ -1544,12 +1552,17 @@ impl FilePane {
         for id in hide {
             self.hub.dismiss(id);
         }
+        for id in stop {
+            self.hub.cancel(id);
+        }
     }
 
     /// One transfer: name and size on top, a thin bar, then the file it is on (or
-    /// what went wrong). Returns true when its × was clicked.
+    /// what went wrong). Returns true when its × was clicked, which stops a running one
+    /// and hides any other.
     fn transfer_row(&self, ui: &mut egui::Ui, r: Rect, t: &super::transfers::Transfer) -> bool {
-        let stalled = t.status == Status::Running && t.updated.elapsed() > STALL;
+        let stopping = t.is_stopping();
+        let stalled = t.status == Status::Running && !stopping && t.updated.elapsed() > STALL;
         let (icon, color) = match (t.status, t.direction) {
             (Status::Error, _) => (Icon::Warn, RED),
             (Status::Done, _) => (Icon::Check, GREEN),
@@ -1565,15 +1578,16 @@ impl FilePane {
 
         // Right side first, so the name knows how much room is left
         let mut right = r.right() - 10.0;
-        let mut dismissed = false;
-        if t.status != Status::Running || stalled {
+        let mut clicked = false;
+        if !stopping {
             let b = Rect::from_min_size(Pos2::new(right - 18.0, line1 - 9.0), Vec2::splat(18.0));
             let x = ui.interact(b, ui.id().with(("hide", t.id)), Sense::click());
             paint_icon(ui.painter(), b.shrink(4.0), Icon::Close, if x.hovered() { TEXT } else { TEXT_DIM });
-            dismissed = x.on_hover_text("Hide").clicked();
+            clicked = x.on_hover_text(if t.status == Status::Running { "Cancel" } else { "Hide" }).clicked();
             right -= 24.0;
         }
         let side = match t.status {
+            Status::Running if stopping => "cancelling…".to_string(),
             Status::Running if t.progress.total > 0 => {
                 format!("{} / {}", format_size(t.progress.transferred), format_size(t.progress.total))
             }
@@ -1616,7 +1630,7 @@ impl FilePane {
             let clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(left, r.top()), Pos2::new(r.right() - 10.0, r.bottom())).intersect(ui.clip_rect()));
             clip.text(Pos2::new(left, r.top() + 35.0), Align2::LEFT_CENTER, below, FontId::proportional(FONT_META), below_color);
         }
-        dismissed
+        clicked
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {

@@ -3,6 +3,7 @@
 //! screen draws nothing and a closed one is gone, while what it started keeps
 //! moving — so the window can still say what is happening, and when it is done.
 
+use crate::cancel::Cancel;
 use crate::types::{Progress, ServerConfig, TransferResult};
 use eframe::egui;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,11 +45,17 @@ pub struct Transfer {
     pub error: Option<String>,
     pub updated: Instant,
     pub finished: Option<Instant>,
+    /// Stops it. The row stays until what was half-done is cleared away.
+    pub cancel: Cancel,
 }
 
 impl Transfer {
     pub fn place(&self) -> &str {
         self.server.as_ref().map(|s| s.name.as_str()).unwrap_or("This PC")
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.status == Status::Running && self.cancel.is_cancelled()
     }
 }
 
@@ -75,8 +82,21 @@ impl Hub {
             error: None,
             updated: Instant::now(),
             finished: None,
+            cancel: Cancel::default(),
         });
         id
+    }
+
+    /// Asks a running transfer to stop.
+    pub fn cancel(&self, id: u64) {
+        if let Some(t) = self.0.lock().unwrap().iter().find(|t| t.id == id) {
+            t.cancel.cancel();
+        }
+    }
+
+    /// What `id` is stopped with, for the task that runs it.
+    pub fn cancel_of(&self, id: u64) -> Cancel {
+        self.0.lock().unwrap().iter().find(|t| t.id == id).map(|t| t.cancel.clone()).unwrap_or_default()
     }
 
     pub fn progress(&self, id: u64, p: Progress) {
@@ -100,6 +120,8 @@ impl Hub {
                 t.detail = (r.skipped > 0).then(|| format!("{} skipped", r.skipped));
                 t.finished = Some(Instant::now());
             }
+            // Stopped by the user, who does not have to be told
+            Err(_) if t.cancel.is_cancelled() => rows.retain(|t| t.id != id),
             Err(e) => {
                 t.status = Status::Error;
                 t.error = Some(e);
@@ -128,6 +150,19 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stopped_transfer_leaves_no_row_and_no_error() {
+        let hub = Hub::default();
+        let a = hub.begin(1, None, Direction::Up, "a".into(), None);
+        let b = hub.begin(1, None, Direction::Up, "b".into(), None);
+        hub.cancel(a);
+        assert!(hub.cancel_of(a).is_cancelled() && !hub.cancel_of(b).is_cancelled());
+        assert!(hub.rows(None)[0].is_stopping());
+        hub.finish(a, Err("Cancelled".into()));
+        let rows = hub.rows(None);
+        assert_eq!((rows.len(), rows[0].id), (1, b));
+    }
 
     #[test]
     fn a_dismissed_dialog_leaves_no_row_and_a_finished_one_is_marked() {

@@ -1,19 +1,18 @@
 //! Open a remote file locally, watch it, and tell the UI when it is saved so the
 //! change can be pushed back — atomically, never a half-written file on the server.
 
+use crate::cancel::Cancel;
 use crate::events::{Notifier, UiEvent};
 use crate::local_fs::{ProgressFn, safe_name, to_display_path};
-use crate::sftp::{Resume, SftpPool, download_file, is_dir, is_special, part_path, remote_base, replace_file, upload_file};
+use crate::sftp::{Resume, SftpPool, StandIn, download_file, is_special, part_path, remote_base, upload_file};
 use crate::types::{Progress, ServerConfig};
 use anyhow::{Result, anyhow, bail};
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
-use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
 
 const UPLOAD_ATTEMPTS: u32 = 3;
@@ -69,11 +68,12 @@ impl FileWatcher {
         server: &ServerConfig,
         remote_path: &str,
         on_progress: Option<ProgressFn>,
+        cancel: &Cancel,
     ) -> Result<PathBuf> {
         let key = format!("{}|{remote_path}", server.id);
         let gate = self.opening.lock().unwrap().entry(key).or_default().clone();
         let started = Instant::now();
-        let _turn = gate.lock().await;
+        let _turn = cancel.or(async { Ok(gate.lock().await) }).await?;
 
         let local = local_copy(server, remote_path);
         if let Some(dir) = local.parent() {
@@ -106,8 +106,8 @@ impl FileWatcher {
                 }
             }
         };
-        let result = pool
-            .with_sftp_resilient(server, on_retry, |sftp| {
+        let result = cancel
+            .or(pool.with_sftp_resilient(server, on_retry, |sftp| {
                 let (from, to, progress, resume) = (from.clone(), to.clone(), on_progress.clone(), resume.clone());
                 async move {
                     let about = sftp.metadata(from.clone()).await.unwrap_or_default();
@@ -124,7 +124,7 @@ impl FileWatcher {
                     })
                     .await
                 }
-            })
+            }))
             .await;
         if let Err(e) = result {
             let _ = std::fs::remove_file(part_path(&local));
@@ -222,38 +222,13 @@ impl Watched {
     }
 }
 
-/// Upload to a temporary name, then move it over the original, which keeps its
-/// permissions and owner: a script has to stay executable and a key private.
+/// Upload to a temporary name, then move it over the original.
 async fn replace_contents(sftp: &SftpSession, local: &Path, remote: &str, resume: &Resume) -> Result<()> {
-    // Behind a link it is the file that gets replaced, not the link
-    let target = match sftp.symlink_metadata(remote.to_string()).await {
-        Ok(m) if m.is_symlink() => sftp.canonicalize(remote.to_string()).await.unwrap_or_else(|_| remote.to_string()),
-        _ => remote.to_string(),
-    };
-    let tmp = format!("{target}.ownssh-tmp");
-    let original = sftp.metadata(target.clone()).await.ok().filter(|m| !is_dir(m));
-    let mode = original.as_ref().and_then(|m| m.permissions).map(|p| p & 0o7777);
-
-    if let Some(mode) = mode {
-        // Made with the right permissions before anything is in it, so that a private
-        // file is not readable by others for the moment it takes to send
-        let attrs = FileAttributes { permissions: Some(mode & 0o777 | 0o200), ..FileAttributes::empty() };
-        if let Ok(mut f) = sftp.open_with_flags_and_attributes(tmp.clone(), OpenFlags::CREATE | OpenFlags::WRITE, attrs).await {
-            let _ = f.shutdown().await;
-        }
-    }
-    upload_file(sftp, local, &tmp, resume, &mut |_| {}).await?;
-
-    // Not every server or user may do this, and the edit matters more. The owner
-    // first: changing it can clear bits of the mode.
-    if let Some(FileAttributes { uid: Some(uid), gid: Some(gid), .. }) = original {
-        let owner = FileAttributes { uid: Some(uid), gid: Some(gid), ..FileAttributes::empty() };
-        let _ = sftp.set_metadata(tmp.clone(), owner).await;
-    }
-    if mode.is_some() {
-        let _ = sftp.set_metadata(tmp.clone(), FileAttributes { permissions: mode, ..FileAttributes::empty() }).await;
-    }
-    replace_file(sftp, &tmp, &target).await
+    let new = StandIn::new(sftp, remote).await;
+    // If this cannot be done the upload cannot either, and that one says why
+    let _ = new.create(sftp).await;
+    upload_file(sftp, local, &new.path, resume, &mut |_| {}).await?;
+    new.take_over(sftp).await
 }
 
 pub async fn upload_file_atomic(pool: &SftpPool, server: &ServerConfig, local: &Path, remote: &str) -> Result<()> {

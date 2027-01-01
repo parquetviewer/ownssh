@@ -472,6 +472,61 @@ pub async fn replace_file(sftp: &SftpSession, from: &str, to: &str) -> Result<()
     Ok(sftp.rename(from.to_string(), to.to_string()).await?)
 }
 
+/// The name a file arrives under when it replaces one on a server. The old one stays
+/// whole until the new one is complete, so stopping halfway loses nothing.
+pub struct StandIn {
+    pub path: String,
+    target: String,
+    /// The file being replaced, None when there is none.
+    original: Option<FileAttributes>,
+}
+
+impl StandIn {
+    pub async fn new(sftp: &SftpSession, remote: &str) -> StandIn {
+        // Behind a link it is the file that gets replaced, not the link
+        let target = match sftp.symlink_metadata(remote.to_string()).await {
+            Ok(m) if m.is_symlink() => sftp.canonicalize(remote.to_string()).await.unwrap_or_else(|_| remote.to_string()),
+            _ => remote.to_string(),
+        };
+        let original = sftp.metadata(target.clone()).await.ok().filter(|m| !is_dir(m) && !is_special(m));
+        StandIn { path: format!("{target}.ownssh-tmp"), target, original }
+    }
+
+    pub fn replaces_a_file(&self) -> bool {
+        self.original.is_some()
+    }
+
+    fn mode(&self) -> Option<u32> {
+        self.original.as_ref().and_then(|m| m.permissions).map(|p| p & 0o7777)
+    }
+
+    /// Made with the right permissions before anything is in it, so that a private file
+    /// is not readable by others for the moment it takes to send.
+    pub async fn create(&self, sftp: &SftpSession) -> Result<()> {
+        let Some(mode) = self.mode() else { return Ok(()) };
+        let attrs = FileAttributes { permissions: Some(mode & 0o777 | 0o200), ..FileAttributes::empty() };
+        let mut f = sftp.open_with_flags_and_attributes(self.path.clone(), OpenFlags::CREATE | OpenFlags::WRITE, attrs).await?;
+        let _ = f.shutdown().await;
+        Ok(())
+    }
+
+    /// Moves it over the original, which keeps its permissions and owner: a script has
+    /// to stay executable and a key private.
+    pub async fn take_over(self, sftp: &SftpSession) -> Result<()> {
+        // Not every server or user may do this, and the contents matter more. The owner
+        // first: changing it can clear bits of the mode.
+        if let Some(FileAttributes { uid: Some(uid), gid: Some(gid), .. }) = self.original {
+            let owner = FileAttributes { uid: Some(uid), gid: Some(gid), ..FileAttributes::empty() };
+            let _ = sftp.set_metadata(self.path.clone(), owner).await;
+        }
+        let mode = self.mode();
+        if mode.is_some() {
+            let _ = sftp.set_metadata(self.path.clone(), FileAttributes { permissions: mode, ..FileAttributes::empty() }).await;
+        }
+        replace_file(sftp, &self.path, &self.target).await
+    }
+}
+
 /// mkdir that treats "it is already a directory" as success, and nothing else.
 pub async fn ensure_remote_dir(sftp: &SftpSession, path: &str) -> Result<()> {
     match sftp.create_dir(path.to_string()).await {

@@ -2,6 +2,7 @@
 //! transfers, delete, sync) against an in-process SSH + SFTP server that serves a
 //! temporary directory. Nothing leaves the machine.
 
+use ownssh::cancel::{Cancel, Cancelled};
 use ownssh::events::{Notifier, UiEvent};
 use ownssh::known_hosts::KnownHosts;
 use ownssh::local_fs::{self, ProgressFn, to_display_path};
@@ -17,7 +18,7 @@ use russh_sftp::protocol::{
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,6 +36,8 @@ struct Quirks {
     aliases: Mutex<HashMap<String, PathBuf>>,
     /// Links, by remote path, and the remote path each leads to.
     links: Mutex<HashMap<String, String>>,
+    /// Files can be written to, but no new ones made.
+    no_new_files: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -239,6 +242,9 @@ impl russh_sftp::server::Handler for Fs {
         opts.read(flags.contains(OpenFlags::READ));
         let real = self.path(&filename);
         let is_new = !real.exists();
+        if is_new && self.quirks.no_new_files.load(Ordering::SeqCst) {
+            return Err(StatusCode::PermissionDenied);
+        }
         let f = opts.open(&real).map_err(code)?;
         if is_new {
             self.set_mode(real, a.permissions);
@@ -463,7 +469,9 @@ async fn upload_download_and_server_to_server_copy() {
         &[to_display_path(&proj)],
         &["proj".to_string()],
         "/",
+        &[],
         Arc::new(move |p| *sink.lock().unwrap() = Some(p)),
+        &Cancel::default(),
     )
     .await
     .unwrap();
@@ -486,6 +494,7 @@ async fn upload_download_and_server_to_server_copy() {
         &to_display_path(dest.path()),
         ConflictPolicy::Replace,
         quiet(),
+        &Cancel::default(),
     )
     .await
     .unwrap();
@@ -502,6 +511,7 @@ async fn upload_download_and_server_to_server_copy() {
         &to_display_path(dest.path()),
         ConflictPolicy::Replace,
         quiet(),
+        &Cancel::default(),
     )
     .await
     .unwrap();
@@ -516,6 +526,7 @@ async fn upload_download_and_server_to_server_copy() {
         &to_display_path(dest.path()),
         ConflictPolicy::KeepBoth,
         quiet(),
+        &Cancel::default(),
     )
     .await
     .unwrap();
@@ -532,6 +543,7 @@ async fn upload_download_and_server_to_server_copy() {
         "/",
         ConflictPolicy::KeepBoth,
         quiet(),
+        &Cancel::default(),
     )
     .await
     .unwrap();
@@ -548,6 +560,7 @@ async fn upload_download_and_server_to_server_copy() {
         "/",
         ConflictPolicy::Skip,
         quiet(),
+        &Cancel::default(),
     )
     .await
     .unwrap();
@@ -694,7 +707,7 @@ async fn a_dropped_connection_resumes_instead_of_starting_over() {
     let local = tempfile::tempdir().unwrap();
     let dest = to_display_path(&local.path().join("archive.bin"));
     let cutter = Cutter::new(&c.pool, data.len() as u64);
-    transfer::download_single(&c.pool, &a, "/archive.bin", &dest, cutter.progress()).await.unwrap();
+    transfer::download_single(&c.pool, &a, "/archive.bin", &dest, cutter.progress(), &Cancel::default()).await.unwrap();
     cutter.check();
     assert!(std::fs::read(local.path().join("archive.bin")).unwrap() == data, "downloaded bytes differ");
     assert!(!local.path().join("archive.bin.ownssh-part").exists(), "the part file was left behind");
@@ -703,7 +716,7 @@ async fn a_dropped_connection_resumes_instead_of_starting_over() {
     let src = local.path().join("up.bin");
     std::fs::write(&src, &data).unwrap();
     let cutter = Cutter::new(&c.pool, data.len() as u64);
-    transfer::upload_paths(&c.pool, &a, &[to_display_path(&src)], &["up.bin".to_string()], "/", cutter.progress()).await.unwrap();
+    transfer::upload_paths(&c.pool, &a, &[to_display_path(&src)], &["up.bin".to_string()], "/", &[], cutter.progress(), &Cancel::default()).await.unwrap();
     cutter.check();
     assert!(std::fs::read(root.path().join("up.bin")).unwrap() == data, "uploaded bytes differ");
 }
@@ -722,8 +735,8 @@ async fn files_of_one_name_are_opened_side_by_side() {
     let port = start_server(root.path()).await;
     let (c, w, s) = (client(true), watcher(), server_cfg(port, PASSWORD));
 
-    let a = w.open_remote_file(&c.pool, &s, "/a/config.py", None).await.unwrap();
-    let b = w.open_remote_file(&c.pool, &s, "/b/config.py", None).await.unwrap();
+    let a = w.open_remote_file(&c.pool, &s, "/a/config.py", None, &Cancel::default()).await.unwrap();
+    let b = w.open_remote_file(&c.pool, &s, "/b/config.py", None, &Cancel::default()).await.unwrap();
     assert_ne!(a, b, "saving one would send it over the other");
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "a");
     assert_eq!(std::fs::read_to_string(&b).unwrap(), "b");
@@ -739,10 +752,10 @@ async fn edits_that_were_not_sent_survive_reopening_and_quitting() {
     let port = start_server(root.path()).await;
     let (c, w, s) = (client(true), watcher(), server_cfg(port, PASSWORD));
 
-    let local = w.open_remote_file(&c.pool, &s, "/notes.txt", None).await.unwrap();
+    let local = w.open_remote_file(&c.pool, &s, "/notes.txt", None, &Cancel::default()).await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     std::fs::write(&local, "an hour of work").unwrap();
-    w.open_remote_file(&c.pool, &s, "/notes.txt", None).await.unwrap();
+    w.open_remote_file(&c.pool, &s, "/notes.txt", None, &Cancel::default()).await.unwrap();
     assert_eq!(std::fs::read_to_string(&local).unwrap(), "an hour of work", "opening it again threw the edit away");
     w.cleanup_all();
     assert_eq!(std::fs::read_to_string(&local).unwrap(), "an hour of work", "quitting threw the edit away");
@@ -794,7 +807,8 @@ async fn a_folder_with_a_socket_and_odd_names_can_be_downloaded_and_deleted() {
     std::fs::create_dir_all(&dest).unwrap();
     let target = [TransferTarget { path: "/app".into(), is_directory: true }];
     let into = to_display_path(&dest);
-    let done = transfer::download_to(&c.pool, &s, &target, &into, ConflictPolicy::Replace, quiet());
+    let go = Cancel::default();
+    let done = transfer::download_to(&c.pool, &s, &target, &into, ConflictPolicy::Replace, quiet(), &go);
     tokio::time::timeout(Duration::from_secs(20), done).await.expect("stuck on the socket").unwrap();
     assert_eq!(std::fs::read_to_string(dest.join("app/main.py")).unwrap(), "code");
     assert!(!dest.join("app/rpc.sock").exists());
@@ -818,7 +832,7 @@ async fn a_file_copied_onto_itself_keeps_its_contents() {
     std::fs::write(dir.path().join("sub/b.txt"), "too").unwrap();
     let here = to_display_path(dir.path());
     let dropped = ["a.txt", "sub"].map(|n| to_display_path(&dir.path().join(n)));
-    transfer::copy_into_local(&here, &dropped, ConflictPolicy::Replace, quiet()).await.unwrap();
+    transfer::copy_into_local(&here, &dropped, ConflictPolicy::Replace, quiet(), &Cancel::default()).await.unwrap();
     assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "precious");
     assert_eq!(std::fs::read_to_string(dir.path().join("sub/b.txt")).unwrap(), "too");
 
@@ -827,7 +841,7 @@ async fn a_file_copied_onto_itself_keeps_its_contents() {
     let (c, one) = (client(true), server_cfg(port, PASSWORD));
     let two = ServerConfig { id: "the same one".into(), ..one.clone() };
     let target = [TransferTarget { path: "/a.txt".into(), is_directory: false }];
-    transfer::copy_remote(&c.pool, &one, &target, &two, "/", ConflictPolicy::Replace, quiet()).await.unwrap();
+    transfer::copy_remote(&c.pool, &one, &target, &two, "/", ConflictPolicy::Replace, quiet(), &Cancel::default()).await.unwrap();
     assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "precious");
 }
 
@@ -837,7 +851,8 @@ async fn a_missing_file_with_a_telling_name_fails_at_once() {
     let port = start_server(root.path()).await;
     let (c, w, s) = (client(true), watcher(), server_cfg(port, PASSWORD));
     // Read as a sign of a dropped connection, "channel" meant two minutes of retries
-    let open = w.open_remote_file(&c.pool, &s, "/channels.db", None);
+    let go = Cancel::default();
+    let open = w.open_remote_file(&c.pool, &s, "/channels.db", None, &go);
     let result = tokio::time::timeout(Duration::from_secs(5), open).await.expect("kept trying");
     assert!(result.is_err());
 }
@@ -862,9 +877,10 @@ async fn two_downloads_of_one_name_at_once_do_not_mix() {
     let dest = tempfile::tempdir().unwrap();
     let into = to_display_path(dest.path());
     let target = [TransferTarget { path: "/backup.sql".into(), is_directory: false }];
+    let go = Cancel::default();
     let (x, y) = tokio::join!(
-        transfer::download_to(&c.pool, &a, &target, &into, ConflictPolicy::Replace, quiet()),
-        transfer::download_to(&c.pool, &b, &target, &into, ConflictPolicy::Replace, quiet()),
+        transfer::download_to(&c.pool, &a, &target, &into, ConflictPolicy::Replace, quiet(), &go),
+        transfer::download_to(&c.pool, &b, &target, &into, ConflictPolicy::Replace, quiet(), &go),
     );
     x.unwrap();
     y.unwrap();
@@ -893,4 +909,171 @@ async fn a_server_that_is_not_there_is_worth_another_try() {
     let port = start_server(root.path()).await;
     let err = c.pool.list(&server_cfg(port, "wrong"), "/").await.unwrap_err();
     assert!(!err.downcast_ref::<ownssh::ssh::SshError>().unwrap().unreachable, "a wrong password stays wrong");
+}
+
+/// Presses Cancel once `at` bytes have moved.
+fn cancel_at(at: u64) -> (ProgressFn, Cancel) {
+    let cancel = Cancel::default();
+    let button = cancel.clone();
+    let progress: ProgressFn = Arc::new(move |p| {
+        if p.transferred >= at {
+            button.cancel();
+        }
+    });
+    (progress, cancel)
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+const BIG: usize = 24_000_000;
+
+#[track_caller]
+fn assert_cancelled<T: std::fmt::Debug>(result: anyhow::Result<T>) {
+    let e = result.expect_err("it ran to the end");
+    assert!(e.is::<Cancelled>(), "{e:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_download_leaves_what_was_there() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("big.bin"), vec![7u8; BIG]).unwrap();
+    let port = start_server(root.path()).await;
+    let (c, s) = (client(true), server_cfg(port, PASSWORD));
+    let here = tempfile::tempdir().unwrap();
+    let dest = here.path().join("big.bin");
+    std::fs::write(&dest, "the old one").unwrap();
+
+    let (progress, cancel) = cancel_at(BIG as u64 / 3);
+    assert_cancelled(transfer::download_single(&c.pool, &s, "/big.bin", &to_display_path(&dest), progress, &cancel).await);
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "the old one");
+    assert_eq!(names(here.path()), ["big.bin"], "a half-written file was left behind");
+
+    // The same name is free again, on the same connection
+    transfer::download_single(&c.pool, &s, "/big.bin", &to_display_path(&dest), quiet(), &Cancel::default()).await.unwrap();
+    assert_eq!(std::fs::metadata(&dest).unwrap().len(), BIG as u64);
+    assert_eq!(c.prompts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_upload_leaves_what_was_there() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("big.bin"), "the old one").unwrap();
+    let port = start_server(root.path()).await;
+    let (c, s) = (client(true), server_cfg(port, PASSWORD));
+    let here = tempfile::tempdir().unwrap();
+    std::fs::write(here.path().join("big.bin"), vec![7u8; BIG]).unwrap();
+    std::fs::create_dir(here.path().join("dir")).unwrap();
+    std::fs::write(here.path().join("dir/new.bin"), vec![7u8; BIG]).unwrap();
+    let path = |n: &str| [to_display_path(&here.path().join(n))];
+
+    // Over a file that exists
+    let (progress, cancel) = cancel_at(BIG as u64 / 3);
+    assert_cancelled(transfer::upload_to(&c.pool, &s, &path("big.bin"), "/", ConflictPolicy::Replace, progress, &cancel).await);
+    assert_eq!(names(root.path()), ["big.bin"], "a half-written file was left behind");
+    assert_eq!(std::fs::read_to_string(root.path().join("big.bin")).unwrap(), "the old one");
+
+    // A new one, in a new folder
+    let (progress, cancel) = cancel_at(BIG as u64 / 3);
+    assert_cancelled(transfer::upload_to(&c.pool, &s, &path("dir"), "/", ConflictPolicy::Replace, progress, &cancel).await);
+    assert!(names(&root.path().join("dir")).is_empty(), "a half-written file was left behind");
+
+    // From one server to another, over a file that exists
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(other.path().join("new.bin"), "the old one").unwrap();
+    std::fs::write(root.path().join("new.bin"), vec![7u8; BIG]).unwrap();
+    let to = server_cfg(start_server(other.path()).await, PASSWORD);
+    let target = [TransferTarget { path: "/new.bin".into(), is_directory: false }];
+    let (progress, cancel) = cancel_at(BIG as u64 / 3);
+    assert_cancelled(transfer::copy_remote(&c.pool, &s, &target, &to, "/", ConflictPolicy::Replace, progress, &cancel).await);
+    assert_eq!(names(other.path()), ["new.bin"], "a half-written file was left behind");
+    assert_eq!(std::fs::read_to_string(other.path().join("new.bin")).unwrap(), "the old one");
+
+    // And not cancelled, each of them arrives
+    let go = Cancel::default();
+    transfer::upload_to(&c.pool, &s, &path("big.bin"), "/", ConflictPolicy::Replace, quiet(), &go).await.unwrap();
+    transfer::upload_to(&c.pool, &s, &path("dir"), "/", ConflictPolicy::Replace, quiet(), &go).await.unwrap();
+    transfer::copy_remote(&c.pool, &s, &target, &to, "/", ConflictPolicy::Replace, quiet(), &go).await.unwrap();
+    for f in [root.path().join("big.bin"), root.path().join("dir/new.bin"), other.path().join("new.bin")] {
+        assert_eq!(std::fs::metadata(&f).unwrap().len(), BIG as u64, "{}", f.display());
+    }
+    assert_eq!((names(root.path()).len(), names(other.path()).len()), (3, 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_over_a_file_keeps_its_mode_even_where_no_new_file_can_be_made() {
+    let root = tempfile::tempdir().unwrap();
+    let there = root.path().join("run.sh");
+    std::fs::write(&there, "the old one, and longer").unwrap();
+    let quirks = Arc::new(Quirks::default());
+    quirks.modes.lock().unwrap().insert(there.clone(), 0o100750);
+    let port = start_quirky_server(root.path(), quirks.clone()).await;
+    let (c, s) = (client(true), server_cfg(port, PASSWORD));
+    let here = tempfile::tempdir().unwrap();
+    let source = here.path().join("run.sh");
+
+    for (locked, text) in [(false, "one"), (true, "two")] {
+        quirks.no_new_files.store(locked, Ordering::SeqCst);
+        std::fs::write(&source, text).unwrap();
+        transfer::upload_to(&c.pool, &s, &[to_display_path(&source)], "/", ConflictPolicy::Replace, quiet(), &Cancel::default()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&there).unwrap(), text);
+        assert_eq!(quirks.modes.lock().unwrap().get(&there).map(|m| m & 0o777), Some(0o750));
+        assert_eq!(names(root.path()), ["run.sh"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_copy_on_this_machine_leaves_what_was_there() {
+    let (from, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(from.path().join("big.bin"), vec![7u8; BIG]).unwrap();
+    std::fs::write(to.path().join("big.bin"), "the old one").unwrap();
+    let (source, dest) = ([to_display_path(&from.path().join("big.bin"))], to_display_path(to.path()));
+
+    let (progress, cancel) = cancel_at(BIG as u64 / 3);
+    assert_cancelled(transfer::copy_into_local(&dest, &source, ConflictPolicy::Replace, progress, &cancel).await);
+    assert_eq!(names(to.path()), ["big.bin"], "a half-written file was left behind");
+    assert_eq!(std::fs::read_to_string(to.path().join("big.bin")).unwrap(), "the old one");
+
+    transfer::copy_into_local(&dest, &source, ConflictPolicy::Replace, quiet(), &Cancel::default()).await.unwrap();
+    assert_eq!(std::fs::metadata(to.path().join("big.bin")).unwrap().len(), BIG as u64);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opening_a_file_can_be_cancelled() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("inject"), "small").unwrap();
+    let port = start_server(root.path()).await;
+    let (c, w, s) = (client(true), watcher(), server_cfg(port, PASSWORD));
+    let local = w.open_remote_file(&c.pool, &s, "/inject", None, &Cancel::default()).await.unwrap();
+
+    std::fs::write(root.path().join("inject"), vec![7u8; BIG]).unwrap();
+    let (progress, cancel) = cancel_at(BIG as u64 / 3);
+    assert_cancelled(w.open_remote_file(&c.pool, &s, "/inject", Some(progress), &cancel).await);
+    assert_eq!(std::fs::read_to_string(&local).unwrap(), "small");
+    assert_eq!(names(local.parent().unwrap()), ["inject"], "a half-written file was left behind");
+
+    // The copy from before may be open in an editor: what is saved there still counts
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    std::fs::write(&local, "an hour of work").unwrap();
+    w.cleanup_all();
+    assert_eq!(std::fs::read_to_string(&local).unwrap(), "an hour of work");
+    std::fs::remove_file(&local).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_says_nothing_does_not_hold_up_cancelling() {
+    // Takes connections and never answers
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (c, w, s) = (client(true), watcher(), server_cfg(silent.local_addr().unwrap().port(), PASSWORD));
+    let cancel = Cancel::default();
+    let button = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        button.cancel();
+    });
+    let open = tokio::time::timeout(Duration::from_secs(3), w.open_remote_file(&c.pool, &s, "/a", None, &cancel));
+    assert_cancelled(open.await.expect("still waiting for the server"));
 }

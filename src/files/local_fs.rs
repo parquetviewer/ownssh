@@ -7,7 +7,8 @@
 //! OS itself accepts either separator on Windows; it is the text the user reads,
 //! and the string comparisons the UI makes, that have to stay consistent.
 
-use crate::sftp::sort_entries;
+use crate::cancel::Cancel;
+use crate::sftp::{part_path, sort_entries};
 use crate::types::{FileEntry, Progress, is_never_transferred};
 use crate::unique_name::next_free_name;
 use anyhow::{Context, Result};
@@ -486,6 +487,7 @@ pub async fn copy_into(
     dest_dir: &str,
     names: &[String],
     on_progress: ProgressFn,
+    cancel: &Cancel,
 ) -> Result<()> {
     let base = native(dest_dir);
     let mut found = Vec::new();
@@ -510,22 +512,36 @@ pub async fn copy_into(
             continue;
         }
         let label = to_display_path(to.strip_prefix(&base).unwrap_or(to));
-        let mut input = tokio::fs::File::open(&item.path).await.with_context(|| format!("cannot read {}", item.path.display()))?;
-        let mut output = tokio::fs::File::create(to).await.with_context(|| format!("cannot write {}", to.display()))?;
-        let mut buf = vec![0u8; 256 * 1024];
-        loop {
-            let n = input.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            output.write_all(&buf[..n]).await?;
-            transferred += n as u64;
-            on_progress(Progress { transferred, total, current_file: label.clone() });
+        // Under another name until it is complete: what it replaces stays whole if the
+        // copy is stopped
+        let part = part_path(to);
+        let copied = cancel
+            .or(async {
+                let mut input = tokio::fs::File::open(&item.path).await.with_context(|| format!("cannot read {}", item.path.display()))?;
+                let mut output = tokio::fs::File::create(&part).await.with_context(|| format!("cannot write {}", part.display()))?;
+                let mut buf = vec![0u8; 256 * 1024];
+                loop {
+                    let n = input.read(&mut buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    output.write_all(&buf[..n]).await?;
+                    transferred += n as u64;
+                    on_progress(Progress { transferred, total, current_file: label.clone() });
+                }
+                output.flush().await?;
+                // A script stays one that can be run
+                #[cfg(unix)]
+                output.set_permissions(input.metadata().await?.permissions()).await?;
+                // Closed for real: the rename needs it shut
+                drop(output.into_std().await);
+                tokio::fs::rename(&part, to).await.with_context(|| format!("cannot write {}", to.display()))
+            })
+            .await;
+        if copied.is_err() {
+            let _ = tokio::fs::remove_file(&part).await;
+            return copied;
         }
-        output.flush().await?;
-        // A script stays one that can be run
-        #[cfg(unix)]
-        output.set_permissions(input.metadata().await?.permissions()).await?;
     }
     on_progress(Progress { transferred: total, total, current_file: String::new() });
     Ok(())
@@ -671,6 +687,7 @@ mod tests {
             &to_display_path(dst.path()),
             &["proj (2)".to_string()],
             std::sync::Arc::new(move |p| *sink.lock().unwrap() = Some(p)),
+            &Cancel::default(),
         )
         .await
         .unwrap();

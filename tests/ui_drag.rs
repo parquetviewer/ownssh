@@ -800,3 +800,39 @@ fn scrolling_one_list_leaves_the_other_where_it_is() {
     assert_ne!(row(&mut h, 450.0, t1), left, "the list did not scroll");
     assert_eq!(row(&mut h, 1000.0, t2), right, "the other list scrolled along");
 }
+
+// ---- Stopping a transfer ----
+
+#[test]
+fn the_cross_of_a_running_transfer_stops_it() {
+    use ownssh::ui::transfers::{Direction, Hub};
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (tab, ..) = folder_of_five(&mut h, dir.path());
+    let hub = Hub::of(&h.ctx);
+
+    // In the pane that started it: one row at the bottom of the window
+    let uid = h.app.file_pane(tab).unwrap().uid;
+    let shown = hub.begin(uid, None, Direction::Down, "inject".into(), Some("Opening…".into()));
+    h.frame(vec![]);
+    h.click_with(1280.0 - 19.0, 800.0 - 4.0 - 44.0 + 11.0, Modifiers::NONE);
+    assert!(hub.cancel_of(shown).is_cancelled(), "the click did not stop it");
+    assert!(hub.rows(None)[0].is_stopping(), "the row stays until the task has ended");
+    hub.finish(shown, Err("Cancelled".into()));
+    h.frame(vec![]);
+    assert!(hub.rows(None).is_empty());
+
+    // In the corner card, when that pane is not on screen
+    let [a, b] = ["one.tar", "two.tar"].map(|n| hub.begin(424242, None, Direction::Up, n.into(), None));
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let card = h.ctx.memory(|m| m.area_rect(egui::Id::new("transfer-toasts"))).expect("the card");
+    // The cross of the last row: inside the margin, above the bar
+    let mut y = card.bottom() - 16.0;
+    while y > card.top() && !hub.cancel_of(b).is_cancelled() {
+        h.click_with(card.right() - 16.0 - 10.0, y, Modifiers::NONE);
+        y -= 6.0;
+    }
+    assert!(hub.cancel_of(b).is_cancelled(), "no cross in the card");
+    assert!(!hub.cancel_of(a).is_cancelled(), "the other one goes on");
+}

@@ -1669,10 +1669,17 @@ impl OwnSshApp {
                             paint_icon(ui.painter(), ir, icon, c);
                             ui.with_layout(EguiLayout::right_to_left(Align::Center), |ui| {
                                 match t.status {
-                                    Status::Running if t.progress.total > 0 => {
-                                        ui.label(RichText::new(format!("{}%", t.progress.percent())).color(TEXT_MID).size(FONT_META));
+                                    Status::Running if t.is_stopping() => {
+                                        ui.label(RichText::new("cancelling…").color(TEXT_DIM).size(FONT_META));
                                     }
-                                    Status::Running => {}
+                                    Status::Running => {
+                                        if icon_button(ui, Icon::Close, "Cancel").clicked() {
+                                            hub.cancel(t.id);
+                                        }
+                                        if t.progress.total > 0 {
+                                            ui.label(RichText::new(format!("{}%", t.progress.percent())).color(TEXT_MID).size(FONT_META));
+                                        }
+                                    }
                                     Status::Done => {
                                         let word = match t.direction {
                                             Direction::Up => "uploaded",
